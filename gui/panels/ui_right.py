@@ -15,7 +15,7 @@ from core.utils import format_size
 
 ROW_HEIGHT = 40
 
-TERMINAL_STATUSES = ("Done",)
+TERMINAL_STATUSES = ("Done", "Invalid stream")
 
 
 class RightPanel(QWidget):

@@ -22,6 +22,7 @@ EXTRACTOR = "extractor"
 POSTPROCESS = "postprocess"
 CANCELLED = "cancelled"
 OUTPUT_MISSING = "output_missing"
+OUTPUT_INVALID = "output_invalid"
 UNKNOWN = "unknown"
 
 
@@ -40,6 +41,7 @@ _MESSAGES = {
     POSTPROCESS: "Post-processing failed (FFmpeg is required).",
     CANCELLED: "Download was cancelled.",
     OUTPUT_MISSING: "The output file is missing or incomplete after download.",
+    OUTPUT_INVALID: "The downloaded file contains no playable media.",
     UNKNOWN: "Download failed.",
 }
 

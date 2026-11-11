@@ -34,7 +34,7 @@ from gui.panels.video_preview import fetch_thumbnail_bytes
 from core.logger import logger
 from core.i18n import tr, add_listener, get_lang, set_lang
 from core.download.format_selector import build_choices, select_audio_format, select_default_format
-from core.storage.job_manager import STATUS_DONE, Job
+from core.storage.job_manager import STATUS_DONE, STATUS_INVALID, Job
 from core.errors import ApplicationError
 from core.updater.installer import spawn_updater
 from core.utils import CONFIG, get_resource_path, save_config
@@ -316,6 +316,7 @@ class MainWindow(QWidget):
         # The queue rows are painted by hand, so they need a repaint to pick up
         # the new palette.
         self.right.queue_list.viewport().update()
+        self.left.preview.refresh_placeholder()
 
     def _sync_theme_checks(self):
         for name, action in self.act_theme.items():
@@ -525,13 +526,21 @@ class MainWindow(QWidget):
         self._video_info = info
         default = self._preview_default_choice()
 
-        thumbnail = None
-        if info.thumbnail:
-            thumbnail = await loop.run_in_executor(None, fetch_thumbnail_bytes, info.thumbnail)
-
-        self.left.preview.set_video(info, choices, default=default, thumbnail=thumbnail)
+        self.left.preview.set_video(info, choices, default=default, thumbnail=None)
         self.left.on_loading(False)
         self.left._update_add_button()
+
+        if info.thumbnail:
+            self._thumbnail_task = asyncio.create_task(
+                self._load_thumbnail(info.thumbnail, info)
+            )
+
+    async def _load_thumbnail(self, url: str, info):
+        """Fetch the thumbnail after the metadata is already on screen."""
+        loop = asyncio.get_running_loop()
+        data = await loop.run_in_executor(None, fetch_thumbnail_bytes, url)
+        if data and self._video_info is info:
+            self.left.preview.set_thumbnail(data)
 
     def _preview_default_choice(self):
         """Default radio selection, honouring "Auto convert to mp3"."""
@@ -818,7 +827,7 @@ class MainWindow(QWidget):
         link is still recognised as downloaded) but are left out of the queue.
         """
         for job in jobs:
-            if job.status == STATUS_DONE:
+            if job.status in (STATUS_DONE, STATUS_INVALID):
                 continue
             self.right.update_queue_item(job, "Waiting")
 

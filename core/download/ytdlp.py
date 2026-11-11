@@ -14,11 +14,12 @@ import re
 import shutil
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 import yt_dlp
@@ -205,6 +206,25 @@ PROXY_ENV = "YTDLP_PROXY"
 # with a network error) the URL is resolved again.
 BROWSER_MANIFEST_TTL = 5 * 60.0
 
+SIGNED_PLAYER_ALPHABET = (
+    "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+)
+
+
+def _signed_player_key(src: str, ts: int) -> str:
+    """The player's sign: base62 of its UTF-8 bytes XORed with 0x7b."""
+    value = int.from_bytes(
+        bytes(byte ^ 0x7B for byte in f"{src}@{ts}".encode("utf-8")),
+        "big",
+    )
+    if value == 0:
+        return SIGNED_PLAYER_ALPHABET[0]
+    encoded = []
+    while value:
+        value, remainder = divmod(value, 62)
+        encoded.append(SIGNED_PLAYER_ALPHABET[remainder])
+    return "".join(reversed(encoded))
+
 
 class YtdlpClient:
     """Thin, blocking wrapper around yt_dlp.YoutubeDL."""
@@ -335,20 +355,24 @@ class YtdlpClient:
         self,
         url: str,
         headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+        proxies: dict[str, str] | None = None,
     ) -> int | None:
         """Get media size from HTTP headers when yt-dlp has no filesize."""
         request_headers = {
             "User-Agent": _BROWSER_UA,
             **(headers or {}),
         }
+        request_timeout = timeout or int(self.config.get("request_timeout", 30))
+        request_proxies = proxies if proxies is not None else self._requests_proxies()
 
         try:
             with requests.head(
                 url,
                 headers=request_headers,
-                timeout=int(self.config.get("request_timeout", 30)),
+                timeout=request_timeout,
                 allow_redirects=True,
-                proxies=self._requests_proxies(),
+                proxies=request_proxies,
             ) as response:
                 content_length = response.headers.get("Content-Length")
                 if content_length and content_length.isdigit():
@@ -365,10 +389,10 @@ class YtdlpClient:
             with requests.get(
                 url,
                 headers=request_headers,
-                timeout=int(self.config.get("request_timeout", 30)),
+                timeout=request_timeout,
                 stream=True,
                 allow_redirects=True,
-                proxies=self._requests_proxies(),
+                proxies=request_proxies,
             ) as response:
                 content_range = response.headers.get("Content-Range")
 
@@ -519,22 +543,36 @@ class YtdlpClient:
     ) -> None:
         """Fill missing format sizes using HTTP Content-Length."""
         http_headers = info.get("http_headers") or {}
+        targets = [
+            fmt
+            for fmt in video_info.formats
+            if fmt.filesize is None
+            and fmt.filesize_approx is None
+            and fmt.url
+            and ".m3u8" not in fmt.url.lower()
+        ]
+        if not targets:
+            return
 
-        for fmt in video_info.formats:
-            if fmt.filesize is not None or fmt.filesize_approx is not None:
-                continue
+        # Probing every format sequentially used to hold the whole preview for
+        # tens of seconds when a host did not answer HEAD. Do it concurrently,
+        # with a short timeout, and cap the number of requests.
+        timeout = min(3, int(self.config.get("request_timeout", 30)))
+        proxies = self._requests_proxies()
+        targets = targets[:16]
 
-            # Manifest URLs such as m3u8 do not represent the final media size.
-            if not fmt.url or ".m3u8" in fmt.url.lower():
-                continue
-
-            size = self._get_content_length(
+        def probe(fmt):
+            return fmt, self._get_content_length(
                 fmt.url,
                 headers=http_headers,
+                timeout=timeout,
+                proxies=proxies,
             )
 
-            if size is not None:
-                fmt.filesize = size
+        with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+            for fmt, size in pool.map(probe, targets):
+                if size is not None:
+                    fmt.filesize = size
 
     # ------------------------------------------------------------------
     # GENERIC MEDIA-URL DISCOVERY
@@ -552,17 +590,33 @@ class YtdlpClient:
             return False
         return not any(f.type == VIDEO and f.height for f in video.formats)
 
-    def _fetch_page(self, url: str) -> Optional[tuple[str, str]]:
+    def _player_session(self) -> requests.Session:
+        """A session that reuses the page/player/TLS connection."""
+        session = requests.Session()
+        session.headers.update({"User-Agent": _BROWSER_UA})
+        proxies = self._requests_proxies()
+        if proxies:
+            session.proxies.update(proxies)
+        return session
+
+    def _fetch_page(
+        self,
+        url: str,
+        session: Optional[requests.Session] = None,
+    ) -> Optional[tuple[str, str]]:
         """Download an HTML page; returns (final url after redirects, text)."""
         self._local.fetch_error = None
         try:
-            response = requests.get(
-                url,
-                headers={"User-Agent": _BROWSER_UA, "Referer": url},
-                timeout=int(self.config.get("request_timeout", 30)),
-                allow_redirects=True,
-                proxies=self._requests_proxies(),
-            )
+            kwargs = {
+                "headers": {"User-Agent": _BROWSER_UA, "Referer": url},
+                "timeout": int(self.config.get("request_timeout", 30)),
+                "allow_redirects": True,
+            }
+            if session is None:
+                kwargs["proxies"] = self._requests_proxies()
+                response = requests.get(url, **kwargs)
+            else:
+                response = session.get(url, **kwargs)
             response.raise_for_status()
         except Exception as exc:
             self._local.fetch_error = exc
@@ -572,6 +626,117 @@ class YtdlpClient:
         if "html" not in (response.headers.get("content-type") or "").lower():
             return None
         return response.url, response.text[:_MAX_SCAN_BYTES]
+
+    def _signed_player_manifest(
+        self,
+        page_url: str,
+        page_html: str,
+        session: Optional[requests.Session] = None,
+    ) -> Optional[tuple[str, str]]:
+        """Resolve the token/sign player API without launching a browser."""
+        if not page_html:
+            return None
+
+        player_url = ""
+        player_src = ""
+        for match in re.finditer(
+            r'<iframe\b[^>]*\bsrc\s*=\s*["\']([^"\']+)["\']',
+            page_html,
+            re.I,
+        ):
+            candidate = urljoin(page_url, html.unescape(match.group(1)))
+            parsed = urlparse(candidate)
+            query = parse_qs(parsed.query)
+            src = (query.get("src") or [""])[0]
+            path = parsed.path.lower()
+            if src and ("player" in path or "videojs" in path):
+                player_url, player_src = candidate, src
+                break
+        if not player_url:
+            return None
+
+        owns_session = session is None
+        session = session or self._player_session()
+        timeout = min(15, int(self.config.get("request_timeout", 30)))
+        try:
+            player = session.get(
+                player_url,
+                headers={"Referer": page_url},
+                timeout=timeout,
+            )
+            player.raise_for_status()
+            player_html = player.text
+            if "token.php" not in player_html or "save_m3u8_cache.php" not in player_html:
+                return None
+
+            token_match = re.search(r"[`'\"]([^`'\"]*token\.php)", player_html)
+            save_match = re.search(
+                r"[`'\"]([^`'\"]*save_m3u8_cache\.php)", player_html
+            )
+            parsed = urlparse(player_url)
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            token_path = (
+                urlparse(token_match.group(1)).path if token_match else "/token.php"
+            )
+            save_path = (
+                urlparse(save_match.group(1)).path
+                if save_match
+                else "/save_m3u8_cache.php"
+            )
+
+            token_response = session.get(
+                urljoin(origin, token_path),
+                params={"file": player_src},
+                headers={"Referer": player_url},
+                timeout=timeout,
+            )
+            token_response.raise_for_status()
+            token_data = token_response.json()
+            token = token_data.get("token")
+            ts = int(token_data.get("ts") or time.time())
+            if not token:
+                return None
+            key = _signed_player_key(player_src, ts)
+
+            cache_response = session.get(
+                urljoin(origin, save_path),
+                params={
+                    "file": player_src,
+                    "token": token,
+                    "ts": ts,
+                    "sign": key,
+                },
+                headers={"Referer": player_url},
+                timeout=timeout,
+            )
+            cache_response.raise_for_status()
+            cache_data = cache_response.json()
+
+            candidates = []
+            source = cache_data.get("source")
+            if isinstance(source, str) and source.startswith(("http://", "https://")):
+                candidates.append(source)
+            m3u8_file = cache_data.get("m3u8_file")
+            if m3u8_file:
+                signed = urljoin(page_url, m3u8_file)
+                separator = "&" if "?" in signed else "?"
+                candidates.append(f"{signed}{separator}sign={key}")
+
+            for candidate in candidates:
+                try:
+                    formats = self._formats_from_url(candidate, page_url)
+                except Exception:
+                    continue
+                if formats:
+                    logger.info("[scan] signed player resolved: %s", candidate)
+                    self._remember_manifest(page_url, candidate, page_url)
+                    return candidate, page_url
+        except Exception as exc:
+            logger.debug("[scan] signed player resolver failed: %s", exc)
+        finally:
+            if owns_session:
+                session.close()
+        return None
 
     @staticmethod
     def _media_candidates(html: str, page_url: str, video_id=None) -> list[str]:
@@ -776,61 +941,71 @@ class YtdlpClient:
 
     def _scan_page_for_media(self, page_url: str, video_id=None, base: Optional[VideoInfo] = None) -> Optional[VideoInfo]:
         """Find the real stream by scanning the page (and the players it loads)."""
-        fetched = self._fetch_page(page_url)
-        self._local.scan_network_failed = self._local.fetch_error is not None
-        page = ""
-        embeds = []
-        related_previews: set[str] = set()
-        browser_tried = False
-        resolved = None
+        session = self._player_session()
+        try:
+            fetched = self._fetch_page(page_url, session=session)
+            self._local.scan_network_failed = self._local.fetch_error is not None
+            page = ""
+            embeds = []
+            related_previews: set[str] = set()
+            browser_tried = False
+            resolved = None
 
-        if fetched:
-            _, page = fetched
-            embeds = self._embed_candidates(page, page_url)
-            related_previews = self._related_preview_urls(page)
+            if fetched:
+                _, page = fetched
+                embeds = self._embed_candidates(page, page_url)
+                related_previews = self._related_preview_urls(page)
 
-            # A JavaScript player has no media URL in the HTML; let the browser
-            # run before trusting media URLs found elsewhere on the page.
-            if self._is_js_player_page(page):
-                browser_tried = True
-                resolved = self._browser_manifest(page_url, related_previews)
-
-            if resolved is None:
-                resolved = self._resolve_manifest(
-                    self._collect_manifests(page, page_url, video_id, embeds=embeds)
+                # A signed player exposes its manifest through a small API;
+                # resolve that before paying for a full browser run.
+                resolved = self._signed_player_manifest(
+                    page_url, page, session=session
                 )
 
-        # A static fetch can fail while a real browser still loads the page
-        # (cold proxy circuit, JS challenge); try the browser in both cases.
-        if resolved is None:
-            should_try_browser = (
-                self._has_player_markup(page, embeds) if page else True
+                # A JavaScript player has no media URL in the HTML; let the
+                # browser run before trusting media URLs found elsewhere.
+                if resolved is None and self._is_js_player_page(page):
+                    browser_tried = True
+                    resolved = self._browser_manifest(page_url, related_previews)
+
+                if resolved is None:
+                    resolved = self._resolve_manifest(
+                        self._collect_manifests(page, page_url, video_id, embeds=embeds)
+                    )
+
+            # A static fetch can fail while a real browser still loads the page
+            # (cold proxy circuit, JS challenge); try the browser in both cases.
+            if resolved is None:
+                should_try_browser = (
+                    self._has_player_markup(page, embeds) if page else True
+                )
+                if should_try_browser and not browser_tried:
+                    resolved = self._browser_manifest(page_url, related_previews)
+            if resolved is None:
+                logger.info("[scan] no media manifest with resolvable quality found")
+                return None
+
+            manifest_url, referer = resolved
+            logger.info(f"[scan] using media manifest found in the page: {manifest_url}")
+
+            formats = self._formats_from_url(manifest_url, referer)
+            metadata = self._page_metadata(page)
+            title = (base.title if base else None) or metadata.get("title") or page_url
+            thumbnail = (base.thumbnail if base else None) or metadata.get("thumbnail")
+
+            return VideoInfo(
+                url=page_url,
+                title=title,
+                thumbnail=thumbnail,
+                duration=base.duration if base else None,
+                uploader=base.uploader if base else None,
+                webpage_url=page_url,
+                extractor=base.extractor if base else None,
+                formats=formats,
+                source_url=manifest_url,
             )
-            if should_try_browser and not browser_tried:
-                resolved = self._browser_manifest(page_url, related_previews)
-        if resolved is None:
-            logger.info("[scan] no media manifest with resolvable quality found")
-            return None
-
-        manifest_url, referer = resolved
-        logger.info(f"[scan] using media manifest found in the page: {manifest_url}")
-
-        formats = self._formats_from_url(manifest_url, referer)
-        metadata = self._page_metadata(page)
-        title = (base.title if base else None) or metadata.get("title") or page_url
-        thumbnail = (base.thumbnail if base else None) or metadata.get("thumbnail")
-
-        return VideoInfo(
-            url=page_url,
-            title=title,
-            thumbnail=thumbnail,
-            duration=base.duration if base else None,
-            uploader=base.uploader if base else None,
-            webpage_url=page_url,
-            extractor=base.extractor if base else None,
-            formats=formats,
-            source_url=manifest_url,
-        )
+        finally:
+            session.close()
 
     def _refresh_manifest(self, page_url: str, fmt: dict) -> Optional[tuple[str, str]]:
         """Re-resolve the manifest for a scanned job (its URL may have expired)."""
@@ -841,36 +1016,44 @@ class YtdlpClient:
             logger.info("[scan] reusing cached manifest for download")
             return cached
 
-        fetched = self._fetch_page(page_url)
-        page = ""
-        embeds = []
-        related_previews: set[str] = set()
-        browser_tried = False
-        resolved = None
+        session = self._player_session()
+        try:
+            fetched = self._fetch_page(page_url, session=session)
+            page = ""
+            embeds = []
+            related_previews: set[str] = set()
+            browser_tried = False
+            resolved = None
 
-        if fetched:
-            _, page = fetched
-            embeds = self._embed_candidates(page, page_url)
-            related_previews = self._related_preview_urls(page)
+            if fetched:
+                _, page = fetched
+                embeds = self._embed_candidates(page, page_url)
+                related_previews = self._related_preview_urls(page)
 
-            if self._is_js_player_page(page):
-                browser_tried = True
-                resolved = self._browser_manifest(page_url, related_previews)
+                resolved = self._signed_player_manifest(
+                    page_url, page, session=session
+                )
+
+                if resolved is None and self._is_js_player_page(page):
+                    browser_tried = True
+                    resolved = self._browser_manifest(page_url, related_previews)
+
+                if resolved is None:
+                    candidates = self._collect_manifests(page, page_url, embeds=embeds)
+                    prefer_host = urlparse(fmt.get("source_url") or "").netloc or None
+                    if prefer_host:
+                        candidates.sort(key=lambda entry: 0 if urlparse(entry[0]).netloc == prefer_host else 1)
+                    resolved = self._resolve_manifest(candidates, wanted_id=fmt.get("format_id"))
 
             if resolved is None:
-                candidates = self._collect_manifests(page, page_url, embeds=embeds)
-                prefer_host = urlparse(fmt.get("source_url") or "").netloc or None
-                if prefer_host:
-                    candidates.sort(key=lambda entry: 0 if urlparse(entry[0]).netloc == prefer_host else 1)
-                resolved = self._resolve_manifest(candidates, wanted_id=fmt.get("format_id"))
-
-        if resolved is None:
-            should_try_browser = (
-                self._has_player_markup(page, embeds) if page else True
-            )
-            if should_try_browser and not browser_tried:
-                resolved = self._browser_manifest(page_url, related_previews)
-        return resolved
+                should_try_browser = (
+                    self._has_player_markup(page, embeds) if page else True
+                )
+                if should_try_browser and not browser_tried:
+                    resolved = self._browser_manifest(page_url, related_previews)
+            return resolved
+        finally:
+            session.close()
 
     def _cached_manifest(
         self,
@@ -967,6 +1150,17 @@ class YtdlpClient:
         if embeds:
             return True
         if re.search(r"<(?:iframe|video)\b|videojs|jwplayer|plyr", page_html, re.I):
+            return True
+        # Single-page apps render the player only after hydration.
+        if re.search(
+            r"""<div[^>]+id\s*=\s*["'](?:root|app|__next|__nuxt)["']""",
+            page_html,
+            re.I,
+        ):
+            return True
+        if re.search(r"""<script[^>]+type\s*=\s*["']module["']""", page_html, re.I):
+            return True
+        if re.search(r"""["']/assets/[^"']+\.js["']""", page_html, re.I):
             return True
         return bool(_JS_PLAYER_RE.search(page_html))
 

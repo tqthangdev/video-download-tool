@@ -43,6 +43,7 @@ STATUS_WAITING = "waiting"
 STATUS_RUNNING = "running"
 STATUS_PAUSED = "paused"
 STATUS_FAILED = "failed"
+STATUS_INVALID = "invalid"
 STATUS_DONE = "done"
 STATUS_DONE_WITH_MISSING = "done_with_missing"
 

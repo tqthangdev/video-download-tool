@@ -119,22 +119,21 @@ class SettingDialog(QDialog):
         self.browser_cb = None
         self.browser_ads_cb = None
         if self.network is not None:
-            layout.addWidget(QLabel(tr("network_label")))
             self.network_cb = make_checkbox(tr("network_fallback"))
             self.network_cb.setChecked(bool(CONFIG.get("network_enabled", True)))
-            layout.addWidget(self.network_cb, 0, Qt.AlignmentFlag.AlignLeft)
+            form.addRow(tr("network_label"), self.network_cb)
 
             self.browser_cb = make_checkbox(tr("browser_fallback"))
             self.browser_cb.setChecked(bool(CONFIG.get("browser_fallback", True)))
             self.browser_cb.setToolTip(tr("browser_fallback_hint"))
-            layout.addWidget(self.browser_cb, 0, Qt.AlignmentFlag.AlignLeft)
+            form.addRow("", self.browser_cb)
 
             self.browser_ads_cb = make_checkbox(tr("browser_block_ads"))
             self.browser_ads_cb.setChecked(bool(CONFIG.get("browser_block_ads", True)))
             self.browser_ads_cb.setToolTip(tr("browser_block_ads_hint"))
             self.browser_ads_cb.setEnabled(self.browser_cb.isChecked())
             self.browser_cb.toggled.connect(self.browser_ads_cb.setEnabled)
-            layout.addWidget(self.browser_ads_cb, 0, Qt.AlignmentFlag.AlignLeft)
+            form.addRow("", self.browser_ads_cb)
 
             layout.addWidget(QLabel(tr("network_learned")))
             self.network_list = QListWidget()

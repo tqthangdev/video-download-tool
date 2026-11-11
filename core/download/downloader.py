@@ -6,22 +6,91 @@ into a human-readable status string, and verifies the produced file.
 
 from __future__ import annotations
 
+import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 
-from core.download.ytdlp import DownloadResult, YtdlpClient
-from core.errors import OUTPUT_MISSING, app_error
-from core.utils import expected_output_path, resolve_output_file
+from core.download.ytdlp import DownloadResult, YtdlpClient, ffmpeg_path
+from core.errors import OUTPUT_INVALID, OUTPUT_MISSING, app_error
+from core.utils import expected_output_path, get_resource_path, resolve_output_file
+
+
+def _ffprobe_path() -> str | None:
+    """Bundled ffprobe first, then the one next to FFmpeg / on PATH."""
+    name = "ffprobe.exe" if os.name == "nt" else "ffprobe"
+    candidates = [get_resource_path(name), get_resource_path(f"vendor/ffmpeg/{name}")]
+    ffmpeg = ffmpeg_path()
+    if ffmpeg:
+        candidates.insert(0, Path(ffmpeg).with_name(name))
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which(name)
+
+
+def _media_is_valid(path: Path) -> bool | None:
+    """Probe the file; None means ffprobe is unavailable (keep old check)."""
+    probe = _ffprobe_path()
+    if not probe:
+        return None
+    try:
+        completed = subprocess.run(
+            [
+                probe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration,size,format_name",
+                "-show_entries",
+                "stream=codec_type,codec_name",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        data = json.loads(completed.stdout or "{}")
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return False
+
+    streams = data.get("streams") or []
+    if not any(
+        stream.get("codec_type") in ("video", "audio")
+        and stream.get("codec_name") not in ("ansi", "bintext", None)
+        for stream in streams
+    ):
+        return False
+
+    fmt = data.get("format") or {}
+    if fmt.get("format_name") == "tty":
+        return False
+    try:
+        duration = float(fmt.get("duration") or 0)
+        size = int(fmt.get("size") or path.stat().st_size)
+    except (TypeError, ValueError, OSError):
+        return True
+    if duration > 0 and size * 8 / duration < 1000:
+        # Init-only / empty segments can still carry a long container duration.
+        return False
+    return True
 
 
 def verify_output(path) -> bool:
-    """A file counts as complete only if it exists and is non-empty."""
+    """A file counts as complete only if it exists and carries real media."""
     if not path:
         return False
     candidate = Path(path)
     try:
-        return candidate.is_file() and candidate.stat().st_size > 0
+        if not candidate.is_file() or candidate.stat().st_size <= 0:
+            return False
     except OSError:
         return False
+    valid = _media_is_valid(candidate)
+    return True if valid is None else valid
 
 
 def _human_bytes(value) -> str:
@@ -115,4 +184,18 @@ class Downloader:
         if resolved is not None and verify_output(resolved):
             return DownloadResult(True, output_file=str(resolved))
 
-        return DownloadResult(False, error=app_error(OUTPUT_MISSING))
+        invalid_file = resolved
+        if invalid_file is None and result.output_file:
+            candidate = Path(result.output_file)
+            if candidate.is_file():
+                invalid_file = candidate
+
+        for invalid in {result.output_file, str(final_path), str(resolved) if resolved else None}:
+            if invalid:
+                try:
+                    Path(invalid).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        code = OUTPUT_INVALID if invalid_file is not None else OUTPUT_MISSING
+        return DownloadResult(False, error=app_error(code))

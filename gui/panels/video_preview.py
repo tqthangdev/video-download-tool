@@ -9,8 +9,8 @@ formats (`MP4 — 720p — 1.05 GB`).
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QMovie
+from PyQt6.QtCore import QRect, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QMovie, QPixmap
 from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -32,6 +32,69 @@ from gui.common.widgets import make_combo, make_radio_button
 THUMB_W = 160
 THUMB_H = 90
 LOADING_ICON_SIZE = 48
+TITLE_MAX_LINES = 4
+
+
+class ElidedLabel(QLabel):
+    """A word-wrapped label that stops after N lines and ends with "...".
+
+    The full text is always kept as the tooltip.
+    """
+
+    def __init__(self, text: str = "", max_lines: int = TITLE_MAX_LINES, parent=None):
+        super().__init__("", parent)
+        self._full_text = ""
+        self._max_lines = max_lines
+        self.setWordWrap(True)
+        if text:
+            self.setText(text)
+
+    def setText(self, text: str):
+        self._full_text = text or ""
+        self.setToolTip(self._full_text)
+        self._relayout()
+
+    def clear(self):
+        self.setText("")
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._relayout()
+
+    def _relayout(self):
+        if not self._full_text:
+            super().setText("")
+            return
+
+        width = max(1, self.contentsRect().width())
+        metrics = self.fontMetrics()
+        max_height = metrics.lineSpacing() * self._max_lines
+
+        def fits(value: str) -> bool:
+            rect = metrics.boundingRect(
+                QRect(0, 0, width, 100000),
+                Qt.TextFlag.TextWordWrap,
+                value,
+            )
+            return rect.height() <= max_height
+
+        text = self._full_text
+        if fits(text):
+            display = text
+        else:
+            words = text.split()
+            low, high = 0, len(words)
+            display = "..."
+            while low <= high:
+                middle = (low + high) // 2
+                candidate = " ".join(words[:middle]) + "..."
+                if fits(candidate):
+                    display = candidate
+                    low = middle + 1
+                else:
+                    high = middle - 1
+
+        super().setText(display)
 
 
 def format_duration(seconds) -> str:
@@ -64,6 +127,8 @@ class VideoPreview(QWidget):
         self._selected: FormatChoice | None = None
         self._is_live = False
         self._updating = False
+        self._has_thumbnail = False
+        self._showing_video = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -91,13 +156,13 @@ class VideoPreview(QWidget):
         meta_layout.setSpacing(2)
 
         line1 = QHBoxLayout()
+        line1.setSpacing(12)
         self.thumb = QLabel()
         self.thumb.setFixedSize(THUMB_W, THUMB_H)
         self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self.title_label = QLabel("")
+        self.title_label = ElidedLabel("", max_lines=TITLE_MAX_LINES)
         self.title_label.setObjectName("video_title")
-        self.title_label.setWordWrap(True)
         # Same height as the thumbnail so the two line up in the row.
         self.title_label.setFixedHeight(THUMB_H)
         self.title_label.setAlignment(
@@ -227,6 +292,7 @@ class VideoPreview(QWidget):
         self.uploader_label.setText(
             f"{tr('uploader_label')}: {video_info.uploader}" if video_info.uploader else ""
         )
+        self._showing_video = True
         self.set_thumbnail(thumbnail)
 
         self._choices = list(choices)
@@ -285,6 +351,8 @@ class VideoPreview(QWidget):
         self.uploader_label.clear()
         self.live_label.setVisible(False)
         self._is_live = False
+        self._has_thumbnail = False
+        self._showing_video = False
         self.thumb.clear()
         self._choices = []
         self._selected = None
@@ -377,29 +445,52 @@ class VideoPreview(QWidget):
             self.formatChanged.emit(choice)
 
     def set_thumbnail(self, data):
-        """Set the thumbnail from raw image bytes (or None to clear)."""
+        """Set the thumbnail, or the placeholder when no image is available."""
         pixmap = pixmap_from_bytes(data)
+        self._has_thumbnail = pixmap is not None
         if pixmap is None:
-            self.thumb.clear()
-        else:
-            self.thumb.setPixmap(pixmap)
+            pixmap = thumbnail_placeholder_pixmap()
+        self.thumb.setPixmap(pixmap)
+
+    def refresh_placeholder(self):
+        """Re-render the placeholder after a theme change."""
+        if self._showing_video and not self._has_thumbnail:
+            self.thumb.setPixmap(thumbnail_placeholder_pixmap())
+
+
+def _fit_thumbnail(pixmap: QPixmap) -> QPixmap:
+    """Cover the preview slot and centre-crop to exactly THUMB_W x THUMB_H."""
+    scaled = pixmap.scaled(
+        THUMB_W,
+        THUMB_H,
+        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    x = max(0, (scaled.width() - THUMB_W) // 2)
+    y = max(0, (scaled.height() - THUMB_H) // 2)
+    return scaled.copy(x, y, THUMB_W, THUMB_H)
+
+
+def thumbnail_placeholder_pixmap() -> QPixmap:
+    """The themed "no thumbnail" image, scaled to the preview slot."""
+    from gui.common import theme
+
+    pixmap = QPixmap(theme.asset("images/thumbnail-placeholder.svg"))
+    if pixmap.isNull():
+        pixmap = QPixmap(THUMB_W, THUMB_H)
+        pixmap.fill(QColor(theme.color("surface")))
+    return _fit_thumbnail(pixmap)
 
 
 def pixmap_from_bytes(data):
     """Scale raw image bytes into a preview pixmap, or None on failure."""
     if not data:
         return None
-    from PyQt6.QtGui import QPixmap
 
     pixmap = QPixmap()
     if not pixmap.loadFromData(data):
         return None
-    return pixmap.scaled(
-        THUMB_W,
-        THUMB_H,
-        Qt.AspectRatioMode.KeepAspectRatio,
-        Qt.TransformationMode.SmoothTransformation,
-    )
+    return _fit_thumbnail(pixmap)
 
 
 def fetch_thumbnail_bytes(url) -> bytes | None:

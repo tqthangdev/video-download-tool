@@ -189,7 +189,7 @@ def _status_color(status: str) -> str:
         return "#2196F3"
     if status == "Waiting":
         return "#FFC107"
-    if status in ("Error", "Failed"):
+    if status in ("Error", "Failed", "Invalid stream"):
         return "#F44336"
     if status == "Paused":
         return "#9E9E9E"

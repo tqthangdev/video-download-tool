@@ -13,7 +13,7 @@ from PyQt6.QtCore import QObject, pyqtSignal
 
 from core.download.downloader import Downloader
 from core.download.ytdlp import YtdlpClient, ffmpeg_available
-from core.errors import CANCELLED
+from core.errors import CANCELLED, OUTPUT_INVALID
 from core.logger import logger
 from core.network.manager import NetworkManager
 from core.network.tor import TorManager
@@ -21,6 +21,7 @@ from core.storage.job_manager import (
     RESTORABLE_STATUSES,
     STATUS_DONE,
     STATUS_FAILED,
+    STATUS_INVALID,
     STATUS_PAUSED,
     STATUS_RUNNING,
     STATUS_WAITING,
@@ -370,12 +371,18 @@ class Engine(QObject):
                     self.progress.emit(job.key, "Paused")
                 else:
                     message = str(result.error) if result.error else "Download failed."
+                    invalid = (
+                        result.error is not None
+                        and result.error.code == OUTPUT_INVALID
+                    )
                     await self.db.aupdate_error(job.id, message)
-                    await self.db.aupdate_status(job.id, STATUS_FAILED)
+                    await self.db.aupdate_status(
+                        job.id, STATUS_INVALID if invalid else STATUS_FAILED
+                    )
                     # Failed is terminal: nothing will resume this job, so its
                     # scratch folder must not be left on disk (flow.md #27).
                     remove_job_temp_dir(job.save_path, job.session_id, job.id)
-                    self.progress.emit(job.key, "Failed")
+                    self.progress.emit(job.key, "Invalid stream" if invalid else "Failed")
                     logger.warning(f"[{job.title}] Failed: {message}")
 
             except asyncio.CancelledError:
