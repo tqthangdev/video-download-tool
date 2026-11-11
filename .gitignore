@@ -43,6 +43,7 @@ tests/*
 !tests/test_phase1_contracts.py
 !tests/test_extension_service.py
 !tests/test_http_bridge.py
+!tests/test_app_lifecycle.py
 
 # ==============================
 

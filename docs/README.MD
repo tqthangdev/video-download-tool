@@ -23,6 +23,8 @@ Prebuilt standalone builds (Windows / Linux) are published on [GitHub Releases](
 - **Fast download** — a direct MP4/WebM that supports Range is fetched by 8 parallel connections (4 MiB chunks); HLS/DASH runs 8 concurrent fragments. Falls back to one yt-dlp stream when the server does not support ranges.
 - **Tor proxy** — **Proxy → Auto** (default) keeps the normal network path and starts Tor only for a link that failed as blocked; **On** always uses Tor, **Off** never does. An already-running Tor on `9050`/`9150` is reused.
 - **Auto shutdown** when the queue finishes, with a countdown.
+- **Optional extension bridge** — the app can listen on a token-authenticated loopback HTTP bridge for a future Chrome extension. It is off by default and only starts after a valid extension ID and token are configured.
+- **Tray / single instance** — when the bridge is enabled and the desktop provides a system tray, closing the window keeps the app running in the tray; a second launch reuses the first process. The `videodownloadtool://open` URL scheme can launch it in the background, and **Settings → URL protocol** registers it per user.
 - Bilingual UI (Vietnamese / English).
 
 ## Requirements
@@ -74,7 +76,7 @@ Both launchers install the dependencies automatically if they are missing. Or ru
 
 ## Configuration
 
-`data/config.json` is created next to the app on first run. The **Settings** dialog edits the marked keys:
+`data/config.json` is created next to the app on first run (on Windows the token-bearing config lives in `%APPDATA%\VideoDownloadTool\config.json`). The **Settings** dialog edits the marked keys:
 
 | Key | In Settings | Description |
 | :--- | :--- | :--- |
@@ -92,6 +94,11 @@ Both launchers install the dependencies automatically if they are missing. Or ru
 | `browser_fallback` | yes | Hidden-browser fallback for JavaScript / iframe players |
 | `browser_block_ads` | yes | Block ads, trackers and popups while the browser fallback runs |
 | `browser_timeout` | no | Seconds the browser probe may wait for a media request |
+| `extension_enabled` | yes | Enable the loopback Chrome Extension Bridge (default off) |
+| `extension_port` | yes | Loopback bridge port (default `47821`; read-only in the UI) |
+| `extension_id` | yes | 32-character Chrome extension ID; the bridge will not start without it |
+| `extension_token` | yes | Random bridge token, generated on first enable; masked in the UI and never logged |
+| `extension_close_to_tray` | yes | Keep the app in the tray when the window closes (requires a tray and an enabled bridge) |
 | `default_audio_bitrates` | no | Bitrates offered in the MP3 group |
 | `request_timeout` | no | Per-request timeout, seconds |
 | `download_retry` | no | Retries for failed requests |

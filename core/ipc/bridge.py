@@ -108,6 +108,8 @@ class BridgeServer:
         self._loop_thread_id: Optional[int] = None
         self._rate_lock = threading.Lock()
         self._rate_hits: deque[float] = deque()
+        self._shutdown_leftovers: tuple[threading.Thread, ...] = ()
+        self._shutdown_server_alive = False
 
     @property
     def host(self) -> str:
@@ -128,6 +130,15 @@ class BridgeServer:
     @property
     def allow_no_origin(self) -> bool:
         return self._allow_no_origin
+
+    @property
+    def shutdown_leftovers(self) -> tuple[threading.Thread, ...]:
+        """Threads that outlived the bounded shutdown join (diagnostics)."""
+        return self._shutdown_leftovers
+
+    @property
+    def shutdown_server_alive(self) -> bool:
+        return self._shutdown_server_alive
 
     def start(self) -> int:
         """Start listening; returns the bound port. Idempotent while running."""
@@ -190,7 +201,7 @@ class BridgeServer:
             server.shutdown()
 
     def stop(self) -> None:
-        """Stop accepting, close the socket, and join the server thread."""
+        """Stop accepting, close the socket, and join threads with a bound."""
         self.stop_accepting()
         with self._lock:
             server = self._server
@@ -199,12 +210,31 @@ class BridgeServer:
             self._thread = None
             self._running = False
             self._accepting = False
+
+        join_timeout = max(0.5, min(2.0, float(self._action_timeout)))
+        leftovers = ()
         if server is not None:
             server.server_close()
+            leftovers = server.join_handlers(join_timeout)
+        server_alive = False
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=self._action_timeout + 2.0)
+            thread.join(timeout=join_timeout)
+            server_alive = thread.is_alive()
+            if server_alive:
+                logger.warning(
+                    "[bridge] server thread is still alive after %.1fs", join_timeout
+                )
+        self._shutdown_leftovers = leftovers
+        self._shutdown_server_alive = server_alive
+        if leftovers or server_alive:
+            logger.warning(
+                "[bridge] stopped with %d handler thread(s) still alive: %s",
+                len(leftovers),
+                ", ".join(item.name for item in leftovers) or "server thread",
+            )
+        else:
+            logger.info("[bridge] stopped cleanly")
         self._bound_port = 0
-        logger.info("[bridge] stopped")
 
     def _rate_allow(self) -> bool:
         if self._rate_limit <= 0:
@@ -282,14 +312,16 @@ class BridgeServer:
 class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer with a hard concurrent-handler limit."""
 
-    daemon_threads = False
-    block_on_close = True
+    daemon_threads = True
+    block_on_close = False
     allow_reuse_address = True
     request_queue_size = 64
 
     def __init__(self, server_address, handler_class, *, bridge, max_concurrent):
         self.bridge = bridge
         self._slots = threading.BoundedSemaphore(max_concurrent)
+        self._handler_lock = threading.Lock()
+        self._handler_threads: set[threading.Thread] = set()
         super().__init__(server_address, handler_class)
 
     def process_request(self, request, client_address):
@@ -297,17 +329,44 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
             self.close_request(request)
             return
         self._slots.acquire()
+        thread = threading.Thread(
+            target=self._run_handler,
+            args=(request, client_address),
+            name="vdt-http-handler",
+            daemon=True,
+        )
+        with self._handler_lock:
+            self._handler_threads.add(thread)
         try:
-            super().process_request(request, client_address)
+            thread.start()
         except Exception:
+            with self._handler_lock:
+                self._handler_threads.discard(thread)
             self._slots.release()
             raise
 
-    def process_request_thread(self, request, client_address):
+    def _run_handler(self, request, client_address):
         try:
-            super().process_request_thread(request, client_address)
+            self.process_request_thread(request, client_address)
         finally:
             self._slots.release()
+            with self._handler_lock:
+                self._handler_threads.discard(threading.current_thread())
+
+    def join_handlers(self, timeout: float):
+        """Join tracked handler threads; return the ones still alive."""
+        with self._handler_lock:
+            threads = list(self._handler_threads)
+        deadline = time.monotonic() + max(0.0, timeout)
+        for thread in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)
+        with self._handler_lock:
+            return tuple(
+                thread for thread in self._handler_threads if thread.is_alive()
+            )
 
 
 class _BridgeRequestHandler(BaseHTTPRequestHandler):

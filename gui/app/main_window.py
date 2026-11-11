@@ -1,7 +1,9 @@
 import asyncio
+import inspect
 import os
 import platform
 import subprocess
+import threading
 from pathlib import Path
 
 from qasync import asyncSlot
@@ -77,9 +79,15 @@ class MainWindow(QWidget):
         self._cleanup_done = False
         self._shutdown_cancelled = False
         self._shutdown_seconds_left = 0
-        # Filled by the extension bridge phases; optional for Phase 1.
+        self._background_start = False
+        self._restore_pending = False
+        self._restore_prompted = False
+        self._restore_attempted = False
+        # Filled by ApplicationRuntime.
+        self.runtime = None
         self.bridge = None
         self.extension_service = None
+        self.tray = None
 
         self.init_ui()
         self._update_buttons()
@@ -214,7 +222,7 @@ class MainWindow(QWidget):
 
         self.act_quit = QAction(tr("quit"), self)
         self.act_quit.setShortcut("Ctrl+Q")
-        self.act_quit.triggered.connect(self.close)
+        self.act_quit.triggered.connect(self.request_quit)
         self.menu.addAction(self.act_quit)
 
         return bar
@@ -357,9 +365,12 @@ class MainWindow(QWidget):
     # SETTINGS / ABOUT
     # =========================
     def open_settings(self):
-        SettingDialog(self, self.engine.network).exec()
+        dialog = SettingDialog(self, self.engine.network, runtime=self.runtime)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
         self._on_network_settings_changed()
         self._sync_download_path()
+        if accepted and self.runtime is not None and not self._shutting_down:
+            asyncio.ensure_future(self.runtime.restart_extension())
 
     def _sync_download_path(self):
         """Apply a path changed in Settings to the active left panel + queue."""
@@ -381,6 +392,19 @@ class MainWindow(QWidget):
             asyncio.ensure_future(self._apply_pending_update())
 
     def _start_restore(self):
+        # The initial startup timer and the tray Show path can both reach this
+        # method. Only one restore attempt is allowed per launch.
+        if self._restore_attempted:
+            return
+
+        # A protocol/background launch must not be blocked by a modal. The
+        # prompt is deferred until the user explicitly shows the window.
+        if self._background_start and not self._restore_prompted:
+            self._restore_pending = True
+            return
+
+        self._restore_attempted = True
+
         # Ask first: only run restore_session when the user wants the previous
         # session back (feedback.md #4). Nothing to ask when there is nothing
         # to restore.
@@ -451,6 +475,8 @@ class MainWindow(QWidget):
         self.act_quit.setText(tr("quit"))
         self.left.retranslate()
         self.right.retranslate()
+        if self.tray is not None:
+            self.tray.retranslate()
         self._update_buttons()
 
     def _apply_cursors(self):
@@ -1090,6 +1116,10 @@ class MainWindow(QWidget):
         try:
             if not self.engine.is_idle:
                 await self.engine.stop()
+            runtime = getattr(self, "runtime", None)
+            if runtime is not None:
+                await runtime.shutdown_extension()
+                runtime.stop()
         except Exception:
             logger.exception("Failed to stop the engine before updating")
 
@@ -1106,6 +1136,43 @@ class MainWindow(QWidget):
         QApplication.instance().quit()
 
     # =========================
+    # TRAY / BACKGROUND
+    # =========================
+    def mark_background_launch(self):
+        self._background_start = True
+        self._restore_pending = True
+        self._restore_prompted = False
+        self._restore_attempted = False
+
+    def show_from_tray(self):
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+        if (
+            self._restore_pending
+            and not self._restore_prompted
+            and not self._restore_attempted
+        ):
+            self._restore_prompted = True
+            self._restore_pending = False
+            QTimer.singleShot(0, self._start_restore)
+
+    def hide_to_tray(self):
+        if self.tray is not None:
+            self.hide()
+
+    def _close_to_tray_enabled(self) -> bool:
+        runtime = self.runtime
+        return bool(runtime is not None and runtime.close_to_tray_enabled)
+
+    def on_external_job(self, job, status):
+        self.right.update_queue_item(job, status)
+        self._update_buttons()
+
+    # =========================
     # CLOSE EVENT CONFIRMATION
     # =========================
     def closeEvent(self, event):
@@ -1114,6 +1181,10 @@ class MainWindow(QWidget):
             return
         if self._quit_requested or self._shutting_down:
             event.ignore()
+            return
+        if self._close_to_tray_enabled():
+            event.ignore()
+            self.hide_to_tray()
             return
 
         # Jobs are saved to the current session's file as they are added, so
@@ -1146,46 +1217,79 @@ class MainWindow(QWidget):
         self._quit_requested = True
         self._shutting_down = True
         self.engine.begin_shutdown()
+        runtime = getattr(self, "runtime", None)
+        if runtime is not None:
+            runtime.stop_accepting()
         self._shutdown_task = asyncio.ensure_future(self._shutdown())
 
     async def _stop_bridge_accepting(self):
         """Stop accepting new bridge requests before cancelling work."""
-        bridge = getattr(self, "bridge", None)
-        if bridge is None:
+        runtime = getattr(self, "runtime", None)
+        if runtime is not None and hasattr(runtime, "stop_accepting"):
+            runtime.stop_accepting()
             return
-        stop = getattr(bridge, "stop_accepting", None)
-        if callable(stop):
-            result = stop()
+        bridge = getattr(self, "bridge", None)
+        if bridge is not None:
+            result = bridge.stop_accepting()
             if asyncio.iscoroutine(result):
                 await result
 
     async def _cancel_resolve_tasks(self):
         """Cancel/cleanup extension resolve tasks before stopping the engine."""
-        service = getattr(self, "extension_service", None)
-        if service is None:
+        runtime = getattr(self, "runtime", None)
+        if runtime is not None and hasattr(runtime, "cancel_resolves"):
+            await runtime.cancel_resolves()
             return
-        cancel = getattr(service, "cancel_all", None)
-        if callable(cancel):
-            result = cancel()
-            if asyncio.iscoroutine(result):
-                await result
-
-    async def _shutdown_bridge(self):
-        bridge = getattr(self, "bridge", None)
-        if bridge is None:
-            return
-        stop = getattr(bridge, "shutdown", None) or getattr(bridge, "stop", None)
-        if callable(stop):
-            result = stop()
-            if asyncio.iscoroutine(result):
-                await result
         service = getattr(self, "extension_service", None)
         if service is not None:
-            shutdown = getattr(service, "shutdown", None)
-            if callable(shutdown):
-                result = shutdown()
-                if asyncio.iscoroutine(result):
-                    await result
+            await service.cancel_all()
+
+    async def _shutdown_bridge(self):
+        # ApplicationRuntime stops the blocking HTTP server on a dedicated
+        # thread while qasync keeps servicing in-flight handlers.
+        runtime = getattr(self, "runtime", None)
+        if runtime is not None and hasattr(runtime, "shutdown_extension"):
+            await runtime.shutdown_extension()
+            return
+        bridge = getattr(self, "bridge", None)
+        if bridge is not None:
+            if inspect.iscoroutinefunction(bridge.stop):
+                await bridge.stop()
+            else:
+                loop = asyncio.get_running_loop()
+                future = loop.create_future()
+
+                def deliver(exc=None):
+                    if future.done():
+                        return
+                    if exc is not None:
+                        future.set_exception(exc)
+                    else:
+                        future.set_result(None)
+
+                def run_stop():
+                    try:
+                        bridge.stop()
+                    except BaseException as exc:  # noqa: BLE001
+                        loop.call_soon_threadsafe(deliver, exc)
+                    else:
+                        loop.call_soon_threadsafe(deliver)
+
+                thread = threading.Thread(
+                    target=run_stop,
+                    name="vdt-bridge-shutdown-fallback",
+                    daemon=True,
+                )
+                thread.start()
+                try:
+                    await asyncio.wait_for(future, timeout=10.0)
+                except asyncio.TimeoutError:
+                    logger.warning("Bridge shutdown timed out")
+                finally:
+                    thread.join(timeout=2.0)
+        service = getattr(self, "extension_service", None)
+        if service is not None:
+            await service.shutdown()
 
     async def _shutdown(self):
         loop = asyncio.get_running_loop()
@@ -1204,6 +1308,9 @@ class MainWindow(QWidget):
             # shutdown(wait=False) only requests it -- it is not a completion
             # guarantee.
             await loop.run_in_executor(None, self.engine.stop_network)
+            runtime = getattr(self, "runtime", None)
+            if runtime is not None:
+                runtime.stop()
         except Exception:
             logger.exception("Failed during shutdown")
         finally:
@@ -1217,6 +1324,12 @@ class MainWindow(QWidget):
         if self._cleanup_done:
             return
         self._cleanup_done = True
+        try:
+            runtime = getattr(self, "runtime", None)
+            if runtime is not None:
+                runtime.stop()
+        except Exception:
+            logger.exception("Final runtime cleanup failed")
         try:
             self.engine.stop_network()
         except Exception:

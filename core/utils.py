@@ -1,8 +1,11 @@
 import glob as glob_module
 import json
+import os
 import re
+import secrets
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -120,11 +123,94 @@ DEFAULT_CONFIG = {
     "browser_fallback": True,
     "browser_block_ads": True,
     "browser_timeout": 30,
+    "extension_enabled": False,
+    "extension_port": 47821,
+    "extension_token": "",
+    "extension_id": "",
+    "extension_close_to_tray": True,
 }
+
+_EXTENSION_ID_RE = re.compile(r"^[a-p]{32}$")
+
+
+def is_valid_extension_id(value: str) -> bool:
+    """Chrome extension IDs are exactly 32 lowercase a-p characters."""
+    return bool(_EXTENSION_ID_RE.fullmatch(str(value or "").strip()))
+
+
+def extension_origin(extension_id: str) -> str:
+    extension_id = str(extension_id or "").strip()
+    return f"chrome-extension://{extension_id}" if is_valid_extension_id(extension_id) else ""
+
+
+def _write_config_file(config: dict) -> bool:
+    """Write config atomically and keep the token readable only by the user."""
+    config_path = get_config_path()
+    tmp_name = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".config-",
+            suffix=".tmp",
+            dir=str(config_path.parent),
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(config, handle, indent=4, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        if os.name != "nt":
+            os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, config_path)
+        if os.name != "nt":
+            os.chmod(config_path, 0o600)
+        return True
+    except Exception as exc:
+        from core.logger import logger
+
+        logger.error(f"[config] Failed to write config.json: {exc}")
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        return False
+
+
+def ensure_extension_token(config: dict | None = None) -> str:
+    """Return the stable bridge token, generating it on first enable."""
+    target = CONFIG if config is None else config
+    token = str(target.get("extension_token") or "").strip()
+    if not token:
+        token = secrets.token_urlsafe(32)
+        target["extension_token"] = token
+        save_config(target)
+    return token
+
+
+def regenerate_extension_token(config: dict | None = None) -> str:
+    """Replace the bridge token; the previous token becomes invalid."""
+    target = CONFIG if config is None else config
+    target["extension_token"] = secrets.token_urlsafe(32)
+    save_config(target)
+    return target["extension_token"]
 
 
 def get_config_path() -> Path:
-    """Return the writable user configuration path."""
+    """Return the writable user configuration path.
+
+    Windows keeps the token-bearing config in the user's roaming profile rather
+    than next to a possibly read-only installation directory. Other runtime
+    data keeps its existing location.
+    """
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            config_dir = Path(appdata) / "VideoDownloadTool"
+            try:
+                config_dir.mkdir(parents=True, exist_ok=True)
+                return config_dir / "config.json"
+            except OSError:
+                pass
     return DATA_DIR / "config.json"
 
 
@@ -136,6 +222,18 @@ def load_config() -> dict:
     """
     config_path = get_config_path()
     config = DEFAULT_CONFIG.copy()
+
+    # Migrate the old next-to-executable config on Windows once, so existing
+    # settings (and a previously generated bridge token) are not lost.
+    if os.name == "nt" and not config_path.exists():
+        legacy_config = DATA_DIR / "config.json"
+        if legacy_config.exists():
+            try:
+                shutil.copy2(legacy_config, config_path)
+            except OSError as exc:
+                from core.logger import logger
+
+                logger.error(f"[config] Windows config migration failed: {exc}")
 
     # Existing user configuration
     if config_path.exists() and config_path.stat().st_size > 0:
@@ -154,20 +252,7 @@ def load_config() -> dict:
             # Add newly introduced default fields and drop keys the app no
             # longer knows about (e.g. an option removed after a refactor).
             if set(DEFAULT_CONFIG) != set(user_config):
-                try:
-                    with open(config_path, "w", encoding="utf-8") as f:
-                        json.dump(
-                            config,
-                            f,
-                            indent=4,
-                            ensure_ascii=False,
-                        )
-                except Exception as e:
-                    from core.logger import logger
-
-                    logger.error(
-                        f"[config] Failed to update config.json: {e}"
-                    )
+                _write_config_file(config)
 
         except Exception as e:
             from core.logger import logger
@@ -176,61 +261,24 @@ def load_config() -> dict:
                 f"[config] Error reading config.json, using defaults: {e}"
             )
 
-            try:
-                with open(config_path, "w", encoding="utf-8") as f:
-                    json.dump(
-                        config,
-                        f,
-                        indent=4,
-                        ensure_ascii=False,
-                    )
-            except Exception:
-                pass
+            _write_config_file(config)
 
     # No user config yet: write the app's defaults.
     else:
+        _write_config_file(config)
+
+    if config_path.exists() and os.name != "nt":
         try:
-            with open(config_path, "w", encoding="utf-8") as f:
-                json.dump(
-                    config,
-                    f,
-                    indent=4,
-                    ensure_ascii=False,
-                )
-
-        except Exception as e:
-            from core.logger import logger
-
-            logger.error(
-                f"[config] Failed to create config.json: {e}"
-            )
+            os.chmod(config_path, 0o600)
+        except OSError:
+            pass
 
     return config
 
 
 def save_config(config: dict) -> bool:
-    """Save configuration to the writable user data directory."""
-    config_path = get_config_path()
-
-    try:
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(
-                config,
-                f,
-                indent=4,
-                ensure_ascii=False,
-            )
-
-        return True
-
-    except Exception as e:
-        from core.logger import logger
-
-        logger.error(
-            f"[config] Failed to write config.json: {e}"
-        )
-
-        return False
+    """Save configuration atomically to the writable user data directory."""
+    return _write_config_file(config)
 
 
 CONFIG = load_config()
