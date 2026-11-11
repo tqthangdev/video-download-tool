@@ -301,6 +301,13 @@ def build(name: str, onefile: bool, console: bool) -> int:
             "WARNING: nodriver is not installed — only Playwright will be used.",
             file=sys.stderr,
         )
+    if importlib.util.find_spec("Xlib") is not None:
+        command += ["--collect-all", "Xlib"]
+    else:
+        print(
+            "WARNING: python-xlib is not installed — the nodriver window cannot be hidden.",
+            file=sys.stderr,
+        )
 
     command.append(str(ROOT / "run.py"))
 

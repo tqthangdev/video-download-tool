@@ -292,12 +292,12 @@ async def _nodriver_probe(
         "--autoplay-policy=no-user-gesture-required",
         "--no-first-run",
         "--no-default-browser-check",
-        # The page must keep running while the window sits minimized in the
-        # taskbar; minimize happens through CDP once the page has loaded.
+        # Off-screen is only the first attempt; X11 unmaps the window below.
+        "--window-position=-10000,-10000",
+        "--window-size=1280,720",
         "--disable-background-timer-throttling",
         "--disable-renderer-backgrounding",
         "--disable-backgrounding-occluded-windows",
-        "--window-size=1280,720",
     ]
     proxy_arg = _chrome_proxy_server(proxy_url)
     if proxy_arg:
@@ -314,6 +314,12 @@ async def _nodriver_probe(
             lang="en-US",
             user_data_dir=profile_dir,
         )
+        pid = getattr(getattr(browser, "_process", None), "pid", None)
+        if pid:
+            # Hide the window before navigation so it never flashes on screen.
+            await asyncio.sleep(0.3)
+            _hide_nodriver_window(pid)
+
         page = await browser.get(page_url)
         await page.send(cdp.network.enable())
         page.add_handler(cdp.network.RequestWillBeSent, on_request)
@@ -326,13 +332,8 @@ async def _nodriver_probe(
                 pass
 
         await page.sleep(4)
-        # Let the page load first, then minimize through CDP: the flag alone is
-        # honoured by some window managers and ignored by others.
-        try:
-            await page.minimize()
-        except Exception as exc:
-            logger.debug("[browser] could not minimize: %s", exc)
-
+        if pid:
+            _hide_nodriver_window(pid)
         for selector in (
             ".play-button",
             "#promo-start",
@@ -351,11 +352,8 @@ async def _nodriver_probe(
                 except Exception:
                     pass
 
-        # The player sometimes focuses/restores its window; put it back down.
-        try:
-            await page.minimize()
-        except Exception:
-            pass
+        if pid:
+            _hide_nodriver_window(pid)
 
         deadline = time.monotonic() + timeout
         first_candidate_at = None
@@ -384,6 +382,51 @@ async def _nodriver_probe(
             if not os.path.exists(profile_dir):
                 break
             await asyncio.sleep(0.3)
+
+
+def _hide_nodriver_window(pid: Optional[int]) -> list[str]:
+    """Hide the nodriver Chrome windows on X11 by matching their _NET_WM_PID.
+
+    The page stays mapped/visible to Chrome (so the player is not paused), but
+    the window is unmapped and disappears from the desktop and the taskbar.
+    """
+    if not pid or not sys.platform.startswith("linux") or not os.environ.get("DISPLAY"):
+        return []
+    try:
+        from Xlib import X, display
+    except ImportError:
+        logger.info("[browser] python-xlib is not installed; window stays off-screen")
+        return []
+
+    try:
+        xdisplay = display.Display()
+        root = xdisplay.screen().root
+        atom_pid = xdisplay.intern_atom("_NET_WM_PID")
+        hidden: list[str] = []
+
+        def walk(window) -> None:
+            try:
+                prop = window.get_full_property(atom_pid, X.AnyPropertyType)
+                if prop and prop.value and int(prop.value[0]) == pid:
+                    window.unmap()
+                    hidden.append(hex(window.id))
+            except Exception:
+                pass
+            try:
+                for child in window.query_tree().children:
+                    walk(child)
+            except Exception:
+                pass
+
+        walk(root)
+        xdisplay.sync()
+        xdisplay.close()
+        if hidden:
+            logger.debug("[browser] hid Chrome window(s): %s", ", ".join(hidden))
+        return hidden
+    except Exception:  # noqa: BLE001 - best effort, off-screen remains a fallback
+        logger.debug("[browser] could not hide the Chrome window", exc_info=True)
+        return []
 
 
 def _nodriver_headless() -> bool:

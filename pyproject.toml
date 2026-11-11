@@ -17,6 +17,7 @@ dependencies = [
     "qasync",
     "playwright",
     "nodriver",
+    "python-xlib",
 ]
 
 [project.optional-dependencies]
