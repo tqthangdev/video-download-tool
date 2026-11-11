@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QSettings
 
 from core.i18n import tr
-from core.utils import CONFIG
+from core.utils import CONFIG, save_config
 from gui.panels.video_preview import VideoPreview
 from gui.common.widgets import make_checkbox
 
@@ -171,8 +171,20 @@ class LeftPanel(QWidget):
     # =========================
     def _save_path(self):
         path = self.path_input.text().strip()
-        if path:
-            self.settings.setValue("save_path", path)
+        if not path:
+            return
+        self.settings.setValue("save_path", path)
+        if CONFIG.get("download_path") != path:
+            CONFIG["download_path"] = path
+            save_config(CONFIG)
+
+    def set_path(self, path: str):
+        """Set the active download folder and keep QSettings/CONFIG in sync."""
+        path = str(path or "").strip()
+        if not path:
+            return
+        self.path_input.setText(path)
+        self._save_path()
 
     def on_auto_queue_toggled(self, checked):
         self.settings.setValue("auto_queue", checked)

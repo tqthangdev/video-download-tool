@@ -71,8 +71,15 @@ class MainWindow(QWidget):
         self._choices = []
         self._pending_update = None
         self._closing = False
+        self._quit_requested = False
+        self._shutting_down = False
+        self._shutdown_task = None
+        self._cleanup_done = False
         self._shutdown_cancelled = False
         self._shutdown_seconds_left = 0
+        # Filled by the extension bridge phases; optional for Phase 1.
+        self.bridge = None
+        self.extension_service = None
 
         self.init_ui()
         self._update_buttons()
@@ -352,6 +359,15 @@ class MainWindow(QWidget):
     def open_settings(self):
         SettingDialog(self, self.engine.network).exec()
         self._on_network_settings_changed()
+        self._sync_download_path()
+
+    def _sync_download_path(self):
+        """Apply a path changed in Settings to the active left panel + queue."""
+        new_path = str(CONFIG.get("download_path") or "").strip()
+        if not new_path or new_path == self.left.path_input.text().strip():
+            return
+        self.left.set_path(new_path)
+        asyncio.ensure_future(self.engine.sync_paths(new_path))
 
     def open_about(self):
         AboutDialog(self, on_check_version=self.open_version).exec()
@@ -857,7 +873,7 @@ class MainWindow(QWidget):
 
     async def _stop_for_session_change(self):
         """Selecting/removing a session must not fight an active download."""
-        if self.engine.running:
+        if not self.engine.is_idle:
             await self.engine.stop()
 
     @asyncSlot()
@@ -901,7 +917,7 @@ class MainWindow(QWidget):
 
     @asyncSlot()
     async def start_engine(self):
-        if self.engine.running:
+        if not self.engine.is_idle:
             return
         if self.right.queue_list.count() == 0:
             self._show_message(tr("notify"), tr("queue_empty"))
@@ -919,7 +935,7 @@ class MainWindow(QWidget):
             # Update the queue immediately; stopping a running yt-dlp thread
             # can take a moment and must not delay the visible status.
             self.right.set_all_status("Paused")
-            await self.engine.stop()
+            await self.engine.pause()
         self._update_buttons()
 
     @asyncSlot()
@@ -929,9 +945,14 @@ class MainWindow(QWidget):
                 return
             if not self._check_save_path_exists():
                 return
-            self.right.set_all_status("Starting...")
-            await self.engine.sync_paths(self.left.path_input.text().strip())
-            await self.engine.start()
+            if self.engine.is_paused:
+                self.right.set_all_status("Starting...")
+                await self.engine.sync_paths(self.left.path_input.text().strip())
+                await self.engine.resume()
+            elif self.engine.is_idle:
+                self.right.set_all_status("Starting...")
+                await self.engine.sync_paths(self.left.path_input.text().strip())
+                await self.engine.start()
         self._update_buttons()
 
     def _update_buttons(self):
@@ -1063,9 +1084,11 @@ class MainWindow(QWidget):
 
         source, version = pending
         self._closing = True
+        self._shutting_down = True
+        self.engine.begin_shutdown()
 
         try:
-            if self.engine.running:
+            if not self.engine.is_idle:
                 await self.engine.stop()
         except Exception:
             logger.exception("Failed to stop the engine before updating")
@@ -1089,6 +1112,9 @@ class MainWindow(QWidget):
         if self._closing:
             event.accept()
             return
+        if self._quit_requested or self._shutting_down:
+            event.ignore()
+            return
 
         # Jobs are saved to the current session's file as they are added, so
         # there is nothing to save on exit -- only the exit confirmation.
@@ -1109,14 +1135,89 @@ class MainWindow(QWidget):
             return
 
         event.ignore()
-        asyncio.ensure_future(self._shutdown())
+        self.request_quit()
+
+    def request_quit(self):
+        """Start the one-shot async shutdown; safe to call from a UI action."""
+        if self._closing:
+            return
+        if self._shutdown_task is not None and not self._shutdown_task.done():
+            return
+        self._quit_requested = True
+        self._shutting_down = True
+        self.engine.begin_shutdown()
+        self._shutdown_task = asyncio.ensure_future(self._shutdown())
+
+    async def _stop_bridge_accepting(self):
+        """Stop accepting new bridge requests before cancelling work."""
+        bridge = getattr(self, "bridge", None)
+        if bridge is None:
+            return
+        stop = getattr(bridge, "stop_accepting", None)
+        if callable(stop):
+            result = stop()
+            if asyncio.iscoroutine(result):
+                await result
+
+    async def _cancel_resolve_tasks(self):
+        """Cancel/cleanup extension resolve tasks before stopping the engine."""
+        service = getattr(self, "extension_service", None)
+        if service is None:
+            return
+        cancel = getattr(service, "cancel_all", None)
+        if callable(cancel):
+            result = cancel()
+            if asyncio.iscoroutine(result):
+                await result
+
+    async def _shutdown_bridge(self):
+        bridge = getattr(self, "bridge", None)
+        if bridge is None:
+            return
+        stop = getattr(bridge, "shutdown", None) or getattr(bridge, "stop", None)
+        if callable(stop):
+            result = stop()
+            if asyncio.iscoroutine(result):
+                await result
+        service = getattr(self, "extension_service", None)
+        if service is not None:
+            shutdown = getattr(service, "shutdown", None)
+            if callable(shutdown):
+                result = shutdown()
+                if asyncio.iscoroutine(result):
+                    await result
 
     async def _shutdown(self):
+        loop = asyncio.get_running_loop()
+        self._shutting_down = True
+        self.engine.begin_shutdown()
         try:
-            if self.engine.running:
+            # 1) Stop accepting requests, 2) cancel resolve work, 3) stop
+            # downloads, 4) close the bridge, 5) join network threads off-loop.
+            await self._stop_bridge_accepting()
+            await self._cancel_resolve_tasks()
+            if not self.engine.is_idle:
                 await self.engine.stop()
+            await self._shutdown_bridge()
+            # NetworkManager/Tor own blocking threads; never join them on the
+            # qasync loop. Executor shutdown belongs to aboutToQuit/run.py and
+            # shutdown(wait=False) only requests it -- it is not a completion
+            # guarantee.
+            await loop.run_in_executor(None, self.engine.stop_network)
         except Exception:
-            logger.exception("Failed to stop engine")
+            logger.exception("Failed during shutdown")
         finally:
             self._closing = True
-            self.close()
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+
+    def final_cleanup(self):
+        """Idempotent last-resort cleanup, called from aboutToQuit/run.py."""
+        if self._cleanup_done:
+            return
+        self._cleanup_done = True
+        try:
+            self.engine.stop_network()
+        except Exception:
+            logger.exception("Final network cleanup failed")

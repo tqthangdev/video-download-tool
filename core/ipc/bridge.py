@@ -1,0 +1,609 @@
+"""Authenticated loopback HTTP bridge for the extension service.
+
+The HTTP handler never contains downloader logic. It validates transport
+concerns, hands work to ExtensionService on the application loop, and returns
+JSON. The server owns its listening thread; it never creates an event loop or
+an executor.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import hmac
+import inspect
+import json
+import logging
+import re
+import threading
+import time
+from collections import deque
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Callable, Iterable, Optional
+from urllib.parse import urlsplit
+
+from core.ipc.models import (
+    ERROR_ENGINE_UNAVAILABLE,
+    ERROR_INTERNAL,
+    ERROR_INVALID_REQUEST,
+    ERROR_ORIGIN_DENIED,
+    ERROR_PORT_IN_USE,
+    ERROR_RATE_LIMITED,
+    ERROR_TIMEOUT,
+    ERROR_UNAUTHORIZED,
+    BridgeError,
+)
+
+logger = logging.getLogger(__name__)
+
+HOST = "127.0.0.1"
+DEFAULT_PORT = 47821
+API_PREFIX = "/api/v1"
+MAX_BODY_BYTES = 64 * 1024
+DEFAULT_ACTION_TIMEOUT = 10.0
+DEFAULT_MAX_CONCURRENT_REQUESTS = 8
+DEFAULT_RATE_LIMIT = 120
+DEFAULT_RATE_WINDOW = 60.0
+REQUEST_SOCKET_TIMEOUT = 10.0
+_RESOLVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_CORS_HEADERS = "Content-Type, X-VDT-Token, Idempotency-Key"
+_CORS_METHODS = "GET, POST, PUT, DELETE, OPTIONS"
+
+
+class BridgeServer:
+    """Threaded loopback HTTP server with authentication and strict CORS."""
+
+    def __init__(
+        self,
+        service,
+        *,
+        token: str,
+        allowed_origins: Iterable[str] = (),
+        app_version: str = "",
+        open_callback: Optional[Callable[[], object]] = None,
+        host: str = HOST,
+        port: int = DEFAULT_PORT,
+        loop=None,
+        allow_no_origin: bool = False,
+        max_body_bytes: int = MAX_BODY_BYTES,
+        max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
+        action_timeout: float = DEFAULT_ACTION_TIMEOUT,
+        rate_limit: int = DEFAULT_RATE_LIMIT,
+        rate_window: float = DEFAULT_RATE_WINDOW,
+    ):
+        origins = []
+        for origin in allowed_origins or ():
+            value = str(origin or "").strip()
+            if value:
+                origins.append(value)
+        if any("*" in origin for origin in origins):
+            raise BridgeError(
+                ERROR_ORIGIN_DENIED,
+                "Wildcard origins are not allowed",
+                403,
+            )
+
+        self._service = service
+        self._token = str(token or "")
+        self._allowed_origins = frozenset(origins)
+        self._app_version = str(app_version or "")
+        self._open_callback = open_callback
+        self._host = str(host)
+        self._requested_port = int(port)
+        self._loop = loop
+        self._allow_no_origin = bool(allow_no_origin)
+        self._max_body_bytes = max(1, int(max_body_bytes))
+        self._max_concurrent_requests = max(1, int(max_concurrent_requests))
+        self._action_timeout = max(0.001, float(action_timeout))
+        self._rate_limit = max(0, int(rate_limit))
+        self._rate_window = max(0.001, float(rate_window))
+
+        self._lock = threading.RLock()
+        self._server: Optional[_BoundedThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self._bound_port = 0
+        self._accepting = False
+        self._running = False
+        self._loop_thread_id: Optional[int] = None
+        self._rate_lock = threading.Lock()
+        self._rate_hits: deque[float] = deque()
+
+    @property
+    def host(self) -> str:
+        return self._host
+
+    @property
+    def port(self) -> int:
+        return self._bound_port
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    @property
+    def allowed_origins(self) -> frozenset[str]:
+        return self._allowed_origins
+
+    @property
+    def allow_no_origin(self) -> bool:
+        return self._allow_no_origin
+
+    def start(self) -> int:
+        """Start listening; returns the bound port. Idempotent while running."""
+        with self._lock:
+            if self._running:
+                return self._bound_port
+            if not self._token:
+                raise BridgeError(
+                    ERROR_UNAUTHORIZED,
+                    "Bridge token is not configured",
+                    503,
+                )
+            if not self._allowed_origins and not self._allow_no_origin:
+                raise BridgeError(
+                    ERROR_ORIGIN_DENIED,
+                    "No allowed extension origin is configured",
+                    503,
+                )
+            if self._loop is None:
+                self._loop = asyncio.get_event_loop()
+            self._loop_thread_id = threading.get_ident()
+
+            try:
+                server = _BoundedThreadingHTTPServer(
+                    (self._host, self._requested_port),
+                    _BridgeRequestHandler,
+                    bridge=self,
+                    max_concurrent=self._max_concurrent_requests,
+                )
+            except OSError as exc:
+                raise BridgeError(
+                    ERROR_PORT_IN_USE,
+                    f"Could not bind {self._host}:{self._requested_port}",
+                    503,
+                ) from exc
+
+            self._server = server
+            self._bound_port = int(server.server_address[1])
+            self._accepting = True
+            self._running = True
+            thread = threading.Thread(
+                target=server.serve_forever,
+                name="vdt-http-bridge",
+                daemon=True,
+            )
+            self._thread = thread
+            thread.start()
+
+        logger.info("[bridge] listening on %s:%s", self._host, self._bound_port)
+        return self._bound_port
+
+    def stop_accepting(self) -> None:
+        """Stop accepting new requests while existing handlers may finish."""
+        with self._lock:
+            if not self._accepting:
+                return
+            self._accepting = False
+            server = self._server
+        if server is not None:
+            server.shutdown()
+
+    def stop(self) -> None:
+        """Stop accepting, close the socket, and join the server thread."""
+        self.stop_accepting()
+        with self._lock:
+            server = self._server
+            thread = self._thread
+            self._server = None
+            self._thread = None
+            self._running = False
+            self._accepting = False
+        if server is not None:
+            server.server_close()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=self._action_timeout + 2.0)
+        self._bound_port = 0
+        logger.info("[bridge] stopped")
+
+    def _rate_allow(self) -> bool:
+        if self._rate_limit <= 0:
+            return True
+        now = time.monotonic()
+        with self._rate_lock:
+            while self._rate_hits and now - self._rate_hits[0] > self._rate_window:
+                self._rate_hits.popleft()
+            if len(self._rate_hits) >= self._rate_limit:
+                return False
+            self._rate_hits.append(now)
+            return True
+
+    def _call_service(self, coro):
+        """Run one service coroutine on qasync and never cancel it on timeout."""
+        if self._loop is None or not self._loop.is_running():
+            coro.close()
+            raise BridgeError(
+                ERROR_ENGINE_UNAVAILABLE,
+                "Application loop is not running",
+                503,
+            )
+        if self._loop_thread_id == threading.get_ident():
+            coro.close()
+            raise BridgeError(
+                ERROR_INTERNAL,
+                "Cannot block on the application loop",
+                500,
+            )
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        except Exception as exc:  # noqa: BLE001
+            coro.close()
+            raise BridgeError(ERROR_INTERNAL, "Could not schedule operation", 500) from exc
+
+        try:
+            return future.result(timeout=self._action_timeout)
+        except concurrent.futures.TimeoutError:
+            # Let the operation continue. For enqueue this is essential: the
+            # service stores the Idempotency-Key result, so a client retry with
+            # the same key is safe and never creates a second job.
+            future.add_done_callback(self._consume_future)
+            raise BridgeError(ERROR_TIMEOUT, "Bridge operation timed out", 504)
+        except concurrent.futures.CancelledError as exc:
+            raise BridgeError(ERROR_INTERNAL, "Bridge operation was cancelled", 500) from exc
+
+    @staticmethod
+    def _consume_future(future) -> None:
+        try:
+            future.exception()
+        except BaseException:
+            pass
+
+    async def _open_app(self):
+        if self._open_callback is None:
+            raise BridgeError(
+                ERROR_ENGINE_UNAVAILABLE,
+                "Open callback is not configured",
+                503,
+            )
+        result = self._open_callback()
+        if inspect.isawaitable(result):
+            await result
+        return result
+
+    def _health_data(self) -> dict:
+        return {
+            "app": "video-download-tool",
+            "version": self._app_version,
+            "api_version": 1,
+            "status": "ready",
+        }
+
+
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a hard concurrent-handler limit."""
+
+    daemon_threads = False
+    block_on_close = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+    def __init__(self, server_address, handler_class, *, bridge, max_concurrent):
+        self.bridge = bridge
+        self._slots = threading.BoundedSemaphore(max_concurrent)
+        super().__init__(server_address, handler_class)
+
+    def process_request(self, request, client_address):
+        if not self.bridge._accepting:
+            self.close_request(request)
+            return
+        self._slots.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
+class _BridgeRequestHandler(BaseHTTPRequestHandler):
+    timeout = REQUEST_SOCKET_TIMEOUT
+    protocol_version = "HTTP/1.1"
+    server_version = "VDT"
+    sys_version = ""
+
+    @property
+    def bridge(self) -> BridgeServer:
+        return self.server.bridge
+
+    # Never let the default logger write request lines (which can contain
+    # signed URLs) or headers.
+    def log_message(self, _format, *_args):
+        return
+
+    def log_error(self, _format, *_args):
+        return
+
+    def do_OPTIONS(self):
+        self._handle("OPTIONS")
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    def do_PUT(self):
+        self._handle("PUT")
+
+    def do_DELETE(self):
+        self._handle("DELETE")
+
+    def do_PATCH(self):
+        self._method_not_allowed("PATCH")
+
+    def do_HEAD(self):
+        self._method_not_allowed("HEAD")
+
+    def do_TRACE(self):
+        self._method_not_allowed("TRACE")
+
+    def do_CONNECT(self):
+        self._method_not_allowed("CONNECT")
+
+    def _method_not_allowed(self, _method):
+        self._responded = False
+        self._cors_origin = None
+        try:
+            self._validate_host_and_origin()
+        except BridgeError as exc:
+            self._send_error(exc)
+            return
+        self._send_error(BridgeError(ERROR_INVALID_REQUEST, "Method not allowed", 405))
+
+    def _handle(self, method: str):
+        self._responded = False
+        self._cors_origin: Optional[str] = None
+        try:
+            self._validate_host_and_origin()
+            if method == "OPTIONS":
+                self._respond_options()
+                return
+
+            path = urlsplit(self.path).path
+            if path == f"{API_PREFIX}/health":
+                if method != "GET":
+                    raise BridgeError(ERROR_INVALID_REQUEST, "Method not allowed", 405)
+                self._send_json(HTTPStatus.OK, self.bridge._health_data())
+                return
+
+            self._require_token()
+            if method in ("POST", "PUT", "DELETE") and not self.bridge._rate_allow():
+                raise BridgeError(ERROR_RATE_LIMITED, "Too many requests", 429)
+
+            if path == f"{API_PREFIX}/resolve":
+                if method != "POST":
+                    raise BridgeError(ERROR_INVALID_REQUEST, "Method not allowed", 405)
+                body = self._read_json()
+                url = body.get("url")
+                referer = body.get("referer")
+                if not isinstance(url, str):
+                    raise BridgeError(ERROR_INVALID_REQUEST, "url is required", 400)
+                if referer is not None and not isinstance(referer, str):
+                    raise BridgeError(ERROR_INVALID_REQUEST, "referer must be a string", 400)
+                result = self.bridge._call_service(
+                    self.bridge._service.start_resolve(url, referer)
+                )
+                self._send_json(HTTPStatus.ACCEPTED, result)
+                return
+
+            match = re.fullmatch(rf"{re.escape(API_PREFIX)}/resolve/([^/]+)", path)
+            if match:
+                resolve_id = match.group(1)
+                if not _RESOLVE_ID_RE.fullmatch(resolve_id):
+                    raise BridgeError(ERROR_INVALID_REQUEST, "Invalid resolve id", 400)
+                if method == "GET":
+                    result = self.bridge._call_service(
+                        self.bridge._service.get_resolve(resolve_id)
+                    )
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+                if method == "DELETE":
+                    result = self.bridge._call_service(
+                        self.bridge._service.cancel_resolve(resolve_id)
+                    )
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+                raise BridgeError(ERROR_INVALID_REQUEST, "Method not allowed", 405)
+
+            if path == f"{API_PREFIX}/enqueue":
+                if method != "POST":
+                    raise BridgeError(ERROR_INVALID_REQUEST, "Method not allowed", 405)
+                operation_id = self.headers.get("Idempotency-Key", "").strip()
+                if not operation_id:
+                    raise BridgeError(
+                        ERROR_INVALID_REQUEST,
+                        "Idempotency-Key is required",
+                        400,
+                    )
+                body = self._read_json()
+                if "path" in body:
+                    raise BridgeError(
+                        ERROR_INVALID_REQUEST,
+                        "enqueue does not accept a download path",
+                        400,
+                    )
+                session_id = body.get("session_id")
+                choice_id = body.get("choice_id")
+                auto_start = body.get("auto_start", True)
+                if not isinstance(session_id, str) or not session_id:
+                    raise BridgeError(ERROR_INVALID_REQUEST, "session_id is required", 400)
+                if not isinstance(choice_id, str) or not choice_id:
+                    raise BridgeError(ERROR_INVALID_REQUEST, "choice_id is required", 400)
+                if not isinstance(auto_start, bool):
+                    raise BridgeError(ERROR_INVALID_REQUEST, "auto_start must be boolean", 400)
+                result = self.bridge._call_service(
+                    self.bridge._service.enqueue(
+                        session_id,
+                        choice_id,
+                        operation_id,
+                        auto_start,
+                    )
+                )
+                self._send_json(HTTPStatus.OK, result.to_dict())
+                return
+
+            if path == f"{API_PREFIX}/settings":
+                if method == "GET":
+                    result = self.bridge._call_service(self.bridge._service.get_settings())
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+                if method == "PUT":
+                    body = self._read_json()
+                    download_path = body.get("download_path")
+                    if not isinstance(download_path, str):
+                        raise BridgeError(
+                            ERROR_INVALID_REQUEST,
+                            "download_path is required",
+                            400,
+                        )
+                    result = self.bridge._call_service(
+                        self.bridge._service.update_settings(download_path)
+                    )
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+                raise BridgeError(ERROR_INVALID_REQUEST, "Method not allowed", 405)
+
+            if path == f"{API_PREFIX}/open":
+                if method != "POST":
+                    raise BridgeError(ERROR_INVALID_REQUEST, "Method not allowed", 405)
+                self.bridge._call_service(self.bridge._open_app())
+                self._send_json(HTTPStatus.OK, {"result": "opened"})
+                return
+
+            raise BridgeError(ERROR_INVALID_REQUEST, "Not found", 404)
+        except BridgeError as exc:
+            self._send_error(exc)
+        except Exception:
+            logger.exception("[bridge] unhandled request error")
+            self._send_error(BridgeError(ERROR_INTERNAL, "Internal server error", 500))
+
+    def _validate_host_and_origin(self):
+        expected_host = f"{self.server.server_address[0]}:{self.server.server_address[1]}"
+        host = self.headers.get("Host", "").strip().lower()
+        if host != expected_host.lower():
+            raise BridgeError(ERROR_ORIGIN_DENIED, "Invalid Host header", 403)
+
+        origin = self.headers.get("Origin")
+        if origin is None or not origin.strip():
+            if not self.bridge.allow_no_origin:
+                raise BridgeError(ERROR_ORIGIN_DENIED, "Origin is required", 403)
+            return
+        origin = origin.strip()
+        if origin not in self.bridge.allowed_origins:
+            raise BridgeError(ERROR_ORIGIN_DENIED, "Origin is not allowed", 403)
+        self._cors_origin = origin
+
+    def _require_token(self):
+        provided = self.headers.get("X-VDT-Token", "")
+        if not provided or not hmac.compare_digest(provided, self.bridge._token):
+            raise BridgeError(ERROR_UNAUTHORIZED, "Invalid bridge token", 401)
+
+    def _read_json(self, *, allow_empty: bool = False) -> dict:
+        if self.headers.get("Transfer-Encoding"):
+            raise BridgeError(ERROR_INVALID_REQUEST, "Transfer-Encoding is not supported", 400)
+
+        content_type = (self.headers.get("Content-Type") or "").lower()
+        if "application/json" not in content_type:
+            raise BridgeError(ERROR_INVALID_REQUEST, "Content-Type must be application/json", 400)
+
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            raise BridgeError(ERROR_INVALID_REQUEST, "Content-Length is required", 400)
+        try:
+            length = int(raw_length)
+        except (TypeError, ValueError) as exc:
+            raise BridgeError(ERROR_INVALID_REQUEST, "Invalid Content-Length", 400) from exc
+        if length < 0:
+            raise BridgeError(ERROR_INVALID_REQUEST, "Invalid Content-Length", 400)
+        if length > self.bridge._max_body_bytes:
+            raise BridgeError(ERROR_INVALID_REQUEST, "Request body is too large", 413)
+        if length == 0:
+            if allow_empty:
+                return {}
+            raise BridgeError(ERROR_INVALID_REQUEST, "Request body is required", 400)
+
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise BridgeError(ERROR_INVALID_REQUEST, "Incomplete request body", 400)
+        if not data:
+            if allow_empty:
+                return {}
+            raise BridgeError(ERROR_INVALID_REQUEST, "Request body is required", 400)
+        try:
+            value = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise BridgeError(ERROR_INVALID_REQUEST, "Invalid JSON body", 400) from exc
+        if not isinstance(value, dict):
+            raise BridgeError(ERROR_INVALID_REQUEST, "JSON body must be an object", 400)
+        return value
+
+    def _respond_options(self):
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self._send_common_headers()
+        self.send_header("Access-Control-Allow-Methods", _CORS_METHODS)
+        self.send_header("Access-Control-Allow-Headers", _CORS_HEADERS)
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        self._responded = True
+
+    def _send_common_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Vary", "Origin")
+        if self._cors_origin is not None:
+            self.send_header("Access-Control-Allow-Origin", self._cors_origin)
+
+    def _send_json(self, status, data):
+        if self._responded:
+            return
+        body = json.dumps(
+            {"ok": status < 400, "data": data if status < 400 else None}
+            if status < 400
+            else {"ok": False, "error": data},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        self.send_response(int(status))
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self._send_common_headers()
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+        self._responded = True
+
+    def _send_error(self, error: BridgeError):
+        if self._responded:
+            return
+        body = json.dumps(
+            {
+                "ok": False,
+                "error": {"code": error.code, "message": error.message},
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        self.send_response(int(error.http_status))
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self._send_common_headers()
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+        self._responded = True

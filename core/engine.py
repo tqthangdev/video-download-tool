@@ -7,6 +7,7 @@ default thread pool so the Qt event loop stays responsive (flow.md #53).
 
 import asyncio
 import sqlite3
+import threading
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -36,6 +37,15 @@ from core.utils import (
     remove_job_temp_dir,
     remove_session_temp_dirs,
 )
+
+STATE_IDLE = "idle"
+STATE_RUNNING = "running"
+STATE_PAUSED = "paused"
+STATE_STOPPING = "stopping"
+
+ADD_SESSION_CHANGED = "session_changed"
+ADD_ENGINE_STOPPING = "engine_stopping"
+ADD_SHUTTING_DOWN = "shutting_down"
 
 
 class Engine(QObject):
@@ -78,11 +88,39 @@ class Engine(QObject):
 
         self.queue: asyncio.Queue[Job] = asyncio.Queue()
         self.running = False
+        self._state = STATE_IDLE
+        self._shutting_down = False
+        self._shutdown_guard = threading.RLock()
+        self._lifecycle_lock = asyncio.Lock()
+        self._session_lock = threading.RLock()
+        self._session_generation = 0
         self.workers: list[asyncio.Task] = []
         self.active_jobs: dict[str, Job] = {}
         self.deleted_keys: set[str] = set()
         self._run_task = None
         self.processing_jobs: set[str] = set()
+
+    @property
+    def state(self) -> str:
+        """Lifecycle state: idle, running, paused or stopping."""
+        return self._state
+
+    @property
+    def is_idle(self) -> bool:
+        return self._state == STATE_IDLE
+
+    @property
+    def is_paused(self) -> bool:
+        return self._state == STATE_PAUSED
+
+    @property
+    def is_shutting_down(self) -> bool:
+        return self._shutting_down
+
+    def begin_shutdown(self) -> None:
+        """Reject new jobs/workers before the async shutdown starts."""
+        with self._shutdown_guard:
+            self._shutting_down = True
 
     def ffmpeg_available(self) -> bool:
         return ffmpeg_available()
@@ -150,13 +188,43 @@ class Engine(QObject):
     # QUEUE MANAGEMENT
     # ------------------------------------------------------------------
 
-    async def add_job(self, job: Job) -> str:
+    async def add_job(
+        self,
+        job: Job,
+        *,
+        auto_start: bool = False,
+        expected_session_id: str | None = None,
+    ) -> str:
         """Add a job to the current session's queue, resolving against the DB.
 
         Returns one of: queued, resume, already_queued, already_running,
-        already_downloaded. A duplicate is a duplicate within this session only;
-        the same URL in another session is a separate job.
+        already_downloaded, session_changed, engine_stopping, shutting_down.
+
+        `auto_start` is an atomic add/start operation for an external enqueue:
+        it only starts when the lifecycle state is IDLE. It never resumes a
+        paused engine.
         """
+        async with self._lifecycle_lock:
+            if self._state == STATE_STOPPING:
+                return ADD_ENGINE_STOPPING
+            if self._shutting_down:
+                return ADD_SHUTTING_DOWN
+            # The shutdown guard makes begin_shutdown wait for an in-flight
+            # enqueue (and vice versa), so no job can pass after shutdown
+            # starts. The session lock makes the check + DB/queue write atomic
+            # against open_session/activate_session.
+            with self._shutdown_guard:
+                if self._shutting_down:
+                    return ADD_SHUTTING_DOWN
+                with self._session_lock:
+                    if expected_session_id and expected_session_id != self.session_id:
+                        return ADD_SESSION_CHANGED
+                    result = self._add_job_locked(job)
+                    if auto_start and result in ("queued", "resume") and self.is_idle:
+                        self._start_locked()
+                    return result
+
+    def _add_job_locked(self, job: Job) -> str:
         job.session_id = self.session_id
         existing = self.db.get(job.url, job.format_key)
 
@@ -184,12 +252,32 @@ class Engine(QObject):
                     return "already_downloaded"
 
             self.db.update_status(job.id, STATUS_WAITING)
-            await self.queue.put(job)
+            self.queue.put_nowait(job)
             return "resume"
 
         job = self.db.add(job)
-        await self.queue.put(job)
+        self.queue.put_nowait(job)
         return "queued"
+
+    def _start_locked(self) -> bool:
+        """Start workers while the lifecycle lock is held."""
+        with self._shutdown_guard:
+            if self._shutting_down:
+                return False
+            if self._state != STATE_IDLE:
+                return False
+            self._state = STATE_RUNNING
+            self.running = True
+            self._run_task = asyncio.ensure_future(self._run_workers())
+            return True
+
+    async def _requeue_active_as_paused(self, active: list[Job]) -> None:
+        for job in active:
+            if job.key in self.processing_jobs:
+                continue
+            job.status = STATUS_PAUSED
+            self.progress.emit(job.key, "Paused")
+            await self.queue.put(job)
 
     def _is_queued(self, key: str) -> bool:
         """True when the job is waiting in the queue or downloading right now."""
@@ -252,69 +340,105 @@ class Engine(QObject):
         download is stopped first (it is re-queued as Paused, then deleted) and
         the job identity is forgotten -- the session ends up empty.
         """
-        if self.running:
+        generation = self._session_generation
+        if self._state != STATE_IDLE:
             await self.stop()
 
-        jobs = self.db.all_jobs()
-        self.clear_pending()
-        for job in jobs:
-            job.session_id = job.session_id or self.session_id
+        # Serialize the in-memory clear with add_job and block a session switch
+        # during the DB/queue mutation. No await is allowed in this section.
+        async with self._lifecycle_lock:
+            with self._shutdown_guard:
+                if self._shutting_down or self._state != STATE_IDLE:
+                    return 0
+                with self._session_lock:
+                    if self._session_generation != generation:
+                        return 0
+                    jobs = self.db.all_jobs()
+                    self.clear_pending()
+                    for job in jobs:
+                        job.session_id = job.session_id or self.session_id
 
-        ids = [job.id for job in jobs if job.id is not None]
-        if ids:
-            await asyncio.get_running_loop().run_in_executor(
-                None, self.db.delete_bulk, ids
-            )
+                    ids = [job.id for job in jobs if job.id is not None]
+                    if ids:
+                        self.db.delete_bulk(ids)
 
-        for job in jobs:
-            remove_job_temp_dir(job.save_path, job.session_id, job.id)
+                    for job in jobs:
+                        remove_job_temp_dir(job.save_path, job.session_id, job.id)
 
-        return len(jobs)
+                    return len(jobs)
 
     # ------------------------------------------------------------------
     # RUN / STOP
     # ------------------------------------------------------------------
 
-    async def start(self):
-        if self.running:
-            return
-        self.running = True
-        self._run_task = asyncio.ensure_future(self._run_workers())
+    async def start(self) -> bool:
+        """Start workers from IDLE only; never clears a user pause."""
+        async with self._lifecycle_lock:
+            return self._start_locked()
 
-    async def stop(self):
-        """Stop active downloads without deleting their .part files."""
-        if not self.running and not self.workers:
-            return
+    async def resume(self) -> bool:
+        """Continue a user-paused run. Extension code must not call this."""
+        async with self._lifecycle_lock:
+            with self._shutdown_guard:
+                if self._shutting_down:
+                    return False
+                if self._state != STATE_PAUSED:
+                    return False
+                self._state = STATE_RUNNING
+                self.running = True
+                self._run_task = asyncio.ensure_future(self._run_workers())
+                return True
 
-        self.running = False
+    async def pause(self) -> bool:
+        """Pause an active run without treating it as a stop/quit."""
+        async with self._lifecycle_lock:
+            with self._shutdown_guard:
+                if self._shutting_down:
+                    return False
+                if self._state != STATE_RUNNING:
+                    return False
+                self._state = STATE_PAUSED
+                self.running = False
+                # Snapshot before workers remove themselves from active_jobs.
+                active = list(self.active_jobs.values())
+                run_task = self._run_task
 
-        # Snapshot active jobs before workers remove themselves from active_jobs.
-        active = list(self.active_jobs.values())
-
-        # Do NOT cancel worker tasks.
-        #
-        # yt-dlp runs in a thread-pool executor. Cancelling the asyncio worker
-        # would not reliably stop the underlying yt-dlp thread.
-        #
-        # Instead, should_cancel() notices running=False and the progress hook
-        # raises _Cancelled. yt-dlp then exits while keeping its .part file.
-        if self._run_task:
+        # Do NOT cancel worker tasks. yt-dlp notices running=False through
+        # should_cancel() and exits while keeping its .part file.
+        if run_task is not None:
             try:
-                await self._run_task
+                await run_task
             except asyncio.CancelledError:
                 pass
-            finally:
-                self._run_task = None
 
-        # All active yt-dlp downloads have stopped at this point.
-        # Re-queue them so the next Start resumes the existing .part files.
-        for job in active:
-            if job.key in self.processing_jobs:
-                continue
+        await self._requeue_active_as_paused(active)
+        return True
 
-            job.status = STATUS_PAUSED
-            self.progress.emit(job.key, "Paused")
-            await self.queue.put(job)
+    async def stop(self) -> bool:
+        """Stop the current run for session change, clear or shutdown.
+
+        This is not a user pause: it always ends in IDLE.
+        """
+        async with self._lifecycle_lock:
+            if self._state == STATE_IDLE:
+                return False
+            if self._state == STATE_STOPPING:
+                return False
+            self._state = STATE_STOPPING
+            self.running = False
+            active = list(self.active_jobs.values())
+            run_task = self._run_task
+
+        if run_task is not None:
+            try:
+                await run_task
+            except asyncio.CancelledError:
+                pass
+
+        await self._requeue_active_as_paused(active)
+        async with self._lifecycle_lock:
+            self._state = STATE_IDLE
+        return True
 
     async def _run_workers(self):
         try:
@@ -324,10 +448,20 @@ class Engine(QObject):
             ]
             await asyncio.gather(*self.workers, return_exceptions=True)
         finally:
-            self.running = False
-            self.workers.clear()
-            self._run_task = None
+            restart = False
+            async with self._lifecycle_lock:
+                self.workers.clear()
+                self._run_task = None
+                self.running = False
+                if self._state == STATE_RUNNING:
+                    # A job may have been enqueued while the last worker was
+                    # deciding that the queue was empty. Restart under the same
+                    # lock that serializes enqueue/start.
+                    restart = not self.queue.empty()
+                    self._state = STATE_IDLE
             self.finished.emit()
+            if restart:
+                await self.start()
 
     async def worker(self, wid: int):
         loop = asyncio.get_running_loop()
@@ -551,28 +685,34 @@ class Engine(QObject):
 
     def _open_session_db(self, session_id: str):
         """Point the Engine at another session file and reset in-memory state."""
-        self.db.close()
-        self.session_id = session_id
-        self.db = JobManager(session_db_path(session_id))
-        self.session_store.set_current(session_id)
-        self.queue = asyncio.Queue()
-        self.active_jobs.clear()
-        self.deleted_keys.clear()
-        self.processing_jobs.clear()
+        with self._session_lock:
+            self.db.close()
+            self.session_id = session_id
+            self._session_generation += 1
+            self.db = JobManager(session_db_path(session_id))
+            self.session_store.set_current(session_id)
+            self.queue = asyncio.Queue()
+            self.active_jobs.clear()
+            self.deleted_keys.clear()
+            self.processing_jobs.clear()
 
     def open_session(self, session_id) -> bool:
         """Switch to another session. The caller must have stopped the engine."""
-        if self.running or self.session_store.get(session_id) is None:
-            return False
-        if session_id != self.session_id:
-            self._open_session_db(session_id)
-        return True
+        with self._session_lock:
+            if self._state != STATE_IDLE:
+                return False
+            if self.session_store.get(session_id) is None:
+                return False
+            if session_id != self.session_id:
+                self._open_session_db(session_id)
+            return True
 
     def activate_session(self, session_id, base_path: str | None = None) -> list[Job]:
         """Switch to a session and load its jobs (incomplete ones get queued)."""
-        if not self.open_session(session_id):
-            return []
-        return self._load_current_jobs(base_path)
+        with self._session_lock:
+            if not self.open_session(session_id):
+                return []
+            return self._load_current_jobs(base_path)
 
     def _load_current_jobs(self, base_path: str | None = None) -> list[Job]:
         """Every job of the current session; incomplete ones are queued."""
@@ -593,18 +733,20 @@ class Engine(QObject):
     def delete_session(self, session_id) -> str:
         """Delete a session file (and its scratch folders).
 
-        Returns the id of the session that is current afterwards; a fresh one
+        Returns the id of the current session afterwards; a fresh one
         is created when the deleted session was the last one.
         """
-        if session_id == self.session_id:
-            self.db.close()  # release the file before deleting it
-        self._delete_session_files(session_id)
-        was_current = self.session_store.remove(session_id)
-        if was_current:
-            remaining = self.session_store.list()
-            info = remaining[0] if remaining else self.session_store.create()
-            self._open_session_db(info.id)
-        return self.session_id
+        with self._session_lock:
+            if session_id == self.session_id:
+                self.db.close()  # release the file before deleting it
+            self._delete_session_files(session_id)
+            was_current = self.session_store.remove(session_id)
+            if was_current:
+                remaining = self.session_store.list()
+                info = remaining[0] if remaining else self.session_store.create()
+                self._open_session_db(info.id)
+                return info.id
+            return self.session_id
 
     def delete_all_sessions(self) -> str:
         """Remove every session; open a brand-new empty one."""

@@ -41,11 +41,25 @@ def main():
     # yt-dlp downloads run in this pool so they never block the Qt event loop.
     # Reserve extra threads for interactive work (preview extraction, thumbnails).
     max_workers = int(CONFIG.get("max_workers", 3))
-    loop.set_default_executor(ThreadPoolExecutor(max_workers=max_workers + 8))
+    executor = ThreadPoolExecutor(max_workers=max_workers + 8)
+    loop.set_default_executor(executor)
 
     engine = Engine(max_workers=max_workers, config=CONFIG)
     engine.start_network()
     window = MainWindow(engine)
+
+    cleanup_state = {"done": False}
+
+    def final_cleanup():
+        if cleanup_state["done"]:
+            return
+        cleanup_state["done"] = True
+        try:
+            window.final_cleanup()
+        finally:
+            executor.shutdown(wait=False)
+
+    app.aboutToQuit.connect(final_cleanup)
 
     window.show()
 
@@ -53,7 +67,7 @@ def main():
         with loop:
             loop.run_forever()
     finally:
-        engine.stop_network()
+        final_cleanup()
 
 
 if __name__ == "__main__":

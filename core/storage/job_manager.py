@@ -81,6 +81,12 @@ class Job:
     updated_at: str | None = None
 
     @property
+    def referer(self) -> str | None:
+        """Referer persisted with the selected format; no schema change."""
+        value = str((self.selected_format or {}).get("referer") or "").strip()
+        return value or None
+
+    @property
     def format_key(self) -> str:
         return str((self.selected_format or {}).get("format_id") or "")
 

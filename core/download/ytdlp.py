@@ -285,6 +285,41 @@ class YtdlpClient:
             else:
                 self._local.use_tor = previous
 
+    @staticmethod
+    def _validate_referer(referer: str | None) -> str | None:
+        """Only HTTP(S) referers, with no control characters for headers."""
+        if not referer:
+            return None
+        value = str(referer).strip()
+        if not value:
+            return None
+        if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+            raise ValueError("Invalid referer: control character")
+        parsed = urlparse(value)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("Invalid referer: only HTTP/HTTPS URLs are allowed")
+        return value
+
+    @contextmanager
+    def _request_scope(self, referer: str | None = None):
+        """Per-extraction referer, isolated by the worker's thread-local."""
+        referer = self._validate_referer(referer)
+        previous = getattr(self._local, "referer", None)
+        if referer:
+            self._local.referer = referer
+        else:
+            self._local.__dict__.pop("referer", None)
+        try:
+            yield
+        finally:
+            if previous is None:
+                self._local.__dict__.pop("referer", None)
+            else:
+                self._local.referer = previous
+
+    def _current_referer(self, fallback: str | None = None) -> str | None:
+        return getattr(self._local, "referer", None) or fallback
+
     def _requires_tor(self, url: str) -> bool:
         if self._proxy_mode() != "auto" or self.configured_proxy():
             return False
@@ -437,6 +472,9 @@ class YtdlpClient:
             "continuedl": True,
             "nopart": False,
         }
+        referer = self._current_referer()
+        if referer:
+            opts["http_headers"] = {"Referer": referer}
         if self.proxy_url:
             opts["proxy"] = self.proxy_url
 
@@ -457,7 +495,12 @@ class YtdlpClient:
     # EXTRACTION
     # ------------------------------------------------------------------
 
-    def extract(self, url: str) -> VideoInfo:
+    def extract(self, url: str, referer: str | None = None) -> VideoInfo:
+        """Extract metadata + formats with an optional per-request referer."""
+        with self._request_scope(referer):
+            return self._extract_with_context(url)
+
+    def _extract_with_context(self, url: str) -> VideoInfo:
         """Extract metadata + formats, using Tor only if the link is blocked."""
         self._local.scan_network_failed = False
         mode = self._proxy_mode()
@@ -608,7 +651,10 @@ class YtdlpClient:
         self._local.fetch_error = None
         try:
             kwargs = {
-                "headers": {"User-Agent": _BROWSER_UA, "Referer": url},
+                "headers": {
+                    "User-Agent": _BROWSER_UA,
+                    "Referer": self._current_referer(url) or url,
+                },
                 "timeout": int(self.config.get("request_timeout", 30)),
                 "allow_redirects": True,
             }
@@ -1263,16 +1309,28 @@ class YtdlpClient:
 
         # Formats discovered by a page scan live in a manifest whose URL may
         # carry an expiring token, so resolve a fresh one (plus the headers it
-        # needs) before downloading.
+        # needs) before downloading. The referer travels with the Job so it is
+        # not shared with concurrent downloads.
+        job_referer = getattr(job, "referer", None)
+        if not job_referer:
+            job_referer = str(fmt.get("referer") or "").strip() or None
+        if job_referer:
+            try:
+                job_referer = self._validate_referer(job_referer)
+            except ValueError:
+                logger.warning("[download] ignoring an invalid referer")
+                job_referer = None
         target_url = job.url
         manifest_headers = None
         if fmt.get("source_url"):
             refreshed = self._refresh_manifest(job.url, fmt)
             if refreshed:
                 target_url, referer = refreshed
-                manifest_headers = {"Referer": referer}
+                manifest_headers = {"Referer": job_referer or referer}
             else:
                 logger.warning(f"[{job.title}] could not refresh the media manifest; retrying the page")
+        if job_referer and not manifest_headers:
+            manifest_headers = {"Referer": job_referer}
 
         temp_dir = job_temp_dir(job.save_path, job.session_id, job.id)
         temp_dir.mkdir(parents=True, exist_ok=True)

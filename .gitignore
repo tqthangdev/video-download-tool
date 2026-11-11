@@ -38,7 +38,11 @@ python/
 htmlcov/
 
 # Local test suite (run manually; not tracked or shipped)
-tests/
+tests/*
+# Contract/extension tests are tracked in the repository.
+!tests/test_phase1_contracts.py
+!tests/test_extension_service.py
+!tests/test_http_bridge.py
 
 # ==============================
 
