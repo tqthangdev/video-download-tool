@@ -345,7 +345,7 @@ class FakeBridge:
         return 47821
 
     def stop_accepting(self):
-        pass
+        self.stop_accepting_called = True
 
     def stop(self):
         self.stopped = True
@@ -464,6 +464,76 @@ def test_application_runtime_bridge_disabled_and_port_conflict(monkeypatch):
         CONFIG.update(old)
 
 
+def test_runtime_restart_uses_new_config_and_stops_old(monkeypatch):
+    from gui.app import application_runtime as module
+
+    _app()
+    monkeypatch.setattr(module, "BridgeServer", FakeBridge)
+    monkeypatch.setattr(module, "ExtensionService", FakeService)
+    monkeypatch.setattr(module, "TrayController", FakeTray)
+    old = dict(CONFIG)
+    try:
+        CONFIG.update(
+            {
+                "extension_enabled": True,
+                "extension_id": "a" * 32,
+                "extension_token": "old-token",
+                "extension_port": 47821,
+                "extension_close_to_tray": True,
+            }
+        )
+        FakeBridge.instances.clear()
+        runtime = ApplicationRuntime(FakeWindow(), FakeEngine(), loop=object(), executor=object())
+        runtime.start()
+        first = runtime.bridge
+        assert first is FakeBridge.instances[0]
+
+        async def restart_with_new_config():
+            CONFIG.update(
+                {
+                    "extension_id": "b" * 32,
+                    "extension_token": "new-token",
+                    "extension_port": 48000,
+                }
+            )
+            await runtime.restart_extension()
+            assert first.stop_accepting_called is True
+            assert first.stopped is True
+            assert len(FakeBridge.instances) == 2
+            second = FakeBridge.instances[1]
+            assert second.kwargs["token"] == "new-token"
+            assert second.kwargs["allowed_origins"] == {
+                "chrome-extension://" + "b" * 32
+            }
+            assert second.kwargs["port"] == 48000
+            assert runtime.status == "listening"
+
+            CONFIG["extension_enabled"] = False
+            await runtime.restart_extension()
+            assert second.stop_accepting_called is True
+            assert second.stopped is True
+            assert runtime.bridge is None
+            assert runtime.status == "disabled"
+
+        asyncio.run(restart_with_new_config())
+    finally:
+        CONFIG.clear()
+        CONFIG.update(old)
+
+
+def test_settings_dialog_has_no_extension_section():
+    _app()
+    from gui.dialogs.setting_dialog import SettingDialog
+
+    dialog = SettingDialog(None, network=None)
+    try:
+        assert not hasattr(dialog, "extension_cb")
+        assert not hasattr(dialog, "extension_id_input")
+        assert not hasattr(dialog, "protocol_status_label")
+    finally:
+        dialog.close()
+
+
 def test_application_runtime_fails_closed_and_shutdown_thread(monkeypatch):
     from gui.app import application_runtime as module
 
@@ -561,17 +631,118 @@ def test_close_to_tray_condition_uses_runtime():
 
 def test_extension_status_ui_says_listening_not_connected():
     from core.i18n import tr
-    from gui.dialogs.setting_dialog import SettingDialog
+    from gui.dialogs.extension_dialog import ExtensionDialog
 
     fake = type("Dialog", (), {})()
     fake.runtime = type("Runtime", (), {"status": "listening"})()
-    assert SettingDialog._status_text(fake) == tr("extension_status_listening")
+    fake.status_text = ExtensionDialog.status_text
+    assert ExtensionDialog._status_text(fake) == tr("extension_status_listening")
     fake.runtime.status = "disabled"
-    assert SettingDialog._status_text(fake) == tr("extension_status_disabled")
+    assert ExtensionDialog._status_text(fake) == tr("extension_status_disabled")
     fake.runtime.status = "origin_not_configured"
-    assert SettingDialog._status_text(fake) == tr("extension_status_origin_missing")
+    assert ExtensionDialog._status_text(fake) == tr("extension_status_origin_missing")
     fake.runtime.status = "port_in_use"
-    assert SettingDialog._status_text(fake) == tr("extension_status_port_in_use")
+    assert ExtensionDialog._status_text(fake) == tr("extension_status_port_in_use")
+
+
+def test_extension_dialog_apply_validates_and_saves(monkeypatch):
+    _app()
+    from gui.dialogs import extension_dialog as module
+    from PyQt6.QtWidgets import QDialog
+
+    old = dict(CONFIG)
+    saved = {}
+    errors = []
+
+    class FakeMessageBox:
+        @staticmethod
+        def critical(*args, **kwargs):
+            errors.append((args, kwargs))
+
+    monkeypatch.setattr(module, "save_config", lambda config: saved.update(config) or True)
+    monkeypatch.setattr(module, "QMessageBox", FakeMessageBox)
+    try:
+        CONFIG.update(
+            {
+                "extension_enabled": True,
+                "extension_id": "a" * 32,
+                "extension_port": 47821,
+                "extension_token": "old-token",
+                "extension_close_to_tray": True,
+            }
+        )
+        dialog = module.ExtensionDialog(None, runtime=None)
+        dialog.extension_id_input.setText("b" * 32)
+        dialog.port_input.setText("47999")
+        dialog._on_apply()
+        assert dialog.result() == QDialog.DialogCode.Accepted
+        assert saved["extension_id"] == "b" * 32
+        assert saved["extension_port"] == 47999
+        assert saved["extension_enabled"] is True
+        assert saved["extension_token"] == "old-token"
+        dialog.close()
+
+        saved.clear()
+        invalid_id = module.ExtensionDialog(None, runtime=None)
+        invalid_id.extension_id_input.setText("not-a-valid-id")
+        invalid_id.port_input.setText("47999")
+        invalid_id._on_apply()
+        assert invalid_id.result() != QDialog.DialogCode.Accepted
+        assert saved == {}
+        assert errors
+        invalid_id.close()
+
+        errors.clear()
+        invalid_port = module.ExtensionDialog(None, runtime=None)
+        invalid_port.extension_id_input.setText("a" * 32)
+        invalid_port.port_input.setText("70000")
+        invalid_port._on_apply()
+        assert invalid_port.result() != QDialog.DialogCode.Accepted
+        assert saved == {}
+        assert errors
+        invalid_port.close()
+    finally:
+        CONFIG.clear()
+        CONFIG.update(old)
+
+
+def test_extension_dialog_regeneration_stops_and_restarts(monkeypatch):
+    _app()
+    from gui.dialogs import extension_dialog as module
+
+    class Runtime:
+        status = "listening"
+        statusChanged = type(
+            "Signal", (), {"connect": lambda self, _slot: None}
+        )()
+
+        def __init__(self):
+            self.stopped = False
+            self.restarted = False
+
+        def stop_accepting(self):
+            self.stopped = True
+
+        async def restart_extension(self):
+            self.restarted = True
+
+    monkeypatch.setattr(
+        module,
+        "regenerate_extension_token",
+        lambda _config: "new-token",
+    )
+    runtime = Runtime()
+
+    async def run():
+        dialog = module.ExtensionDialog(None, runtime=runtime)
+        dialog._regenerate_token()
+        await asyncio.sleep(0)
+        assert dialog._token == "new-token"
+        assert runtime.stopped is True
+        assert runtime.restarted is True
+        dialog.close()
+
+    asyncio.run(run())
 
 
 def test_background_no_tray_releases_restore_prompt(monkeypatch):

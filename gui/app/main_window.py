@@ -28,6 +28,7 @@ from gui.dialogs.about_dialog import AboutDialog
 from gui.dialogs.restore_dialog import RestoreDialog
 from gui.dialogs.session_dialog import SessionDialog
 from gui.dialogs.setting_dialog import SettingDialog
+from gui.dialogs.extension_dialog import ExtensionDialog
 from gui.dialogs.version_dialog import VersionDialog
 from gui.dialogs.import_result_dialog import ImportResultDialog
 from gui.common.cursor_utils import apply_pointer_cursors
@@ -209,16 +210,21 @@ class MainWindow(QWidget):
             self.act_proxy[mode] = action
         self._sync_proxy_checks()
 
+        self.menu_extension = self.menu.addMenu(tr("extension_menu"))
+        self.act_extension_config = QAction(tr("extension_config"), self)
+        self.act_extension_config.triggered.connect(self.open_extension_config)
+        self.menu_extension.addAction(self.act_extension_config)
+
         self.act_settings = QAction(tr("settings"), self)
         self.act_settings.setShortcut("Ctrl+S")
         self.act_settings.triggered.connect(self.open_settings)
         self.menu.addAction(self.act_settings)
 
+        self.menu.addSeparator()
+
         self.act_about = QAction(tr("about"), self)
         self.act_about.triggered.connect(self.open_about)
         self.menu.addAction(self.act_about)
-
-        self.menu.addSeparator()
 
         self.act_quit = QAction(tr("quit"), self)
         self.act_quit.setShortcut("Ctrl+Q")
@@ -365,12 +371,38 @@ class MainWindow(QWidget):
     # SETTINGS / ABOUT
     # =========================
     def open_settings(self):
-        dialog = SettingDialog(self, self.engine.network, runtime=self.runtime)
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        SettingDialog(self, self.engine.network).exec()
         self._on_network_settings_changed()
         self._sync_download_path()
+
+    def open_extension_config(self):
+        dialog = ExtensionDialog(self, runtime=self.runtime)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
         if accepted and self.runtime is not None and not self._shutting_down:
-            asyncio.ensure_future(self.runtime.restart_extension())
+            asyncio.ensure_future(self._restart_extension_after_config())
+
+    async def _restart_extension_after_config(self):
+        runtime = self.runtime
+        if runtime is None:
+            return
+        try:
+            await runtime.restart_extension()
+        except Exception:
+            logger.exception("Failed to restart the extension bridge")
+            self._show_message(
+                tr("extension_config_title"),
+                ExtensionDialog.status_text("stopped"),
+                critical=True,
+            )
+            return
+        status = runtime.status
+        if status in ("listening", "disabled"):
+            return
+        self._show_message(
+            tr("extension_config_title"),
+            ExtensionDialog.status_text(status),
+            critical=True,
+        )
 
     def _sync_download_path(self):
         """Apply a path changed in Settings to the active left panel + queue."""
@@ -471,6 +503,8 @@ class MainWindow(QWidget):
             action.setText(tr(f"proxy_{key}"))
         self._sync_proxy_checks()
         self.act_settings.setText(tr("settings"))
+        self.menu_extension.setTitle(tr("extension_menu"))
+        self.act_extension_config.setText(tr("extension_config"))
         self.act_about.setText(tr("about"))
         self.act_quit.setText(tr("quit"))
         self.left.retranslate()
