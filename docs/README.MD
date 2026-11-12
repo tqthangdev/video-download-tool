@@ -162,6 +162,27 @@ or on normal anonymous downloads:
 
 See `extensions/chrome/README.md` for the permission and manual-test checklist.
 
+### Local bridge security
+
+The extension bridge is a loopback-only HTTP API:
+
+- It binds only `127.0.0.1`; the `Host` header must exactly match the bound
+  loopback authority, and duplicate or conflicting `Host` headers are rejected.
+  This blocks DNS-rebinding hostnames from reaching the API.
+- Every sensitive endpoint requires `X-VDT-Token`; loopback alone is never an
+  authentication bypass. The health endpoint stays public for pairing and
+  returns only minimal status data.
+- Browser origins are checked against the exact Chrome extension-origin
+  allowlist. The `X-VDT-Extension-Origin` compatibility header does not replace
+  the token, and CORS never reflects an untrusted origin or uses a wildcard.
+- Resolve/referer URLs must be absolute HTTP/HTTPS URLs. IP literals that are
+  loopback, private, link-local, multicast, reserved, IPv4-mapped IPv6 or
+  translation addresses are rejected. Hostnames are canonicalized with
+  IDNA/UTS #46 and the canonical URL is what the HTTP clients receive; path,
+  query and fragment are preserved for signed media URLs. Resolved-address and
+  redirect pinning belong to the controlled-egress milestone, so this is not a
+  complete SSRF boundary yet.
+
 ### Browser fallback (JavaScript / iframe players)
 
 The page scanner ignores known ad/tracker hosts and creative paths, so an ad creative embedded in the page cannot be mistaken for the main video. Some sites never put a media URL in the HTML: an iframe builds the player in JavaScript and asks its own API for a signed manifest. When that API is the small `token.php` → `save_m3u8_cache.php` pattern, the app resolves it over HTTP first; the browser is only used when that API is absent. Otherwise the static scan runs first; if the page has an iframe/player but no manifest, the app drives a real Chrome through **nodriver**. On Linux/X11 the window is unmapped by PID with `python-xlib`, so it never covers the desktop; the off-screen position remains the fallback. **Playwright** is the fallback. It blocks ads/trackers/popups/images/fonts and media segments, tries to start playback, and captures the `.m3u8`/`.mpd`/`.mp4` request that belongs to the page's main video (related-video previews are ignored). yt-dlp then handles that URL. A resolved browser URL is cached for 5 minutes, so the preview and the download share one browser run; after that (or after a network/HTTP download failure) it is resolved again.

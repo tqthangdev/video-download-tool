@@ -24,6 +24,7 @@ from typing import Callable, Iterable, Optional
 from urllib.parse import urlsplit
 
 from core.ipc.models import (
+    ERROR_INVALID_URL,
     ERROR_ENGINE_UNAVAILABLE,
     ERROR_INTERNAL,
     ERROR_INVALID_REQUEST,
@@ -34,6 +35,7 @@ from core.ipc.models import (
     ERROR_UNAUTHORIZED,
     BridgeError,
 )
+from core.ipc.url_policy import validate_public_url
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +53,15 @@ _CORS_HEADERS = (
     "Content-Type, X-VDT-Token, X-VDT-Extension-Origin, Idempotency-Key"
 )
 _CORS_METHODS = "GET, POST, PUT, DELETE, OPTIONS"
+
+
+def _reject_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
 
 
 class BridgeServer:
@@ -91,7 +102,14 @@ class BridgeServer:
         self._allowed_origins = frozenset(origins)
         self._app_version = str(app_version or "")
         self._open_callback = open_callback
-        self._host = str(host)
+        host = str(host or "").strip()
+        if host != HOST:
+            raise BridgeError(
+                ERROR_ORIGIN_DENIED,
+                "Bridge must bind to 127.0.0.1",
+                503,
+            )
+        self._host = host
         self._requested_port = int(port)
         self._loop = loop
         self._allow_no_origin = bool(allow_no_origin)
@@ -457,8 +475,26 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                     raise BridgeError(ERROR_INVALID_REQUEST, "url is required", 400)
                 if referer is not None and not isinstance(referer, str):
                     raise BridgeError(ERROR_INVALID_REQUEST, "referer must be a string", 400)
+                if set(body) - {"url", "referer", "cookies"}:
+                    raise BridgeError(
+                        ERROR_INVALID_REQUEST,
+                        "Unexpected resolve field",
+                        400,
+                    )
                 if cookies is not None and not isinstance(cookies, list):
                     raise BridgeError(ERROR_INVALID_REQUEST, "cookies must be an array", 400)
+                try:
+                    url = validate_public_url(url)
+                    if referer is not None and referer.strip():
+                        referer = validate_public_url(referer)
+                    elif referer is not None:
+                        referer = None
+                except ValueError as exc:
+                    raise BridgeError(
+                        ERROR_INVALID_URL,
+                        "Invalid or unsafe URL",
+                        400,
+                    ) from exc
                 if cookies is None:
                     result = self.bridge._call_service(
                         self.bridge._service.start_resolve(url, referer)
@@ -506,6 +542,12 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                         "enqueue does not accept a download path",
                         400,
                     )
+                if set(body) - {"session_id", "choice_id", "auto_start"}:
+                    raise BridgeError(
+                        ERROR_INVALID_REQUEST,
+                        "Unexpected enqueue field",
+                        400,
+                    )
                 session_id = body.get("session_id")
                 choice_id = body.get("choice_id")
                 auto_start = body.get("auto_start", True)
@@ -533,6 +575,12 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                     return
                 if method == "PUT":
                     body = self._read_json()
+                    if set(body) - {"download_path"}:
+                        raise BridgeError(
+                            ERROR_INVALID_REQUEST,
+                            "Unexpected settings field",
+                            400,
+                        )
                     download_path = body.get("download_path")
                     if not isinstance(download_path, str):
                         raise BridgeError(
@@ -580,75 +628,130 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             logger.exception("[bridge] unhandled request error")
             self._send_error(BridgeError(ERROR_INTERNAL, "Internal server error", 500))
 
+    def _single_header(self, name: str) -> Optional[str]:
+        values = self.headers.get_all(name)
+        if values is None:
+            return None
+        if len(values) != 1:
+            return None
+        value = values[0]
+        if value != value.strip():
+            return None
+        return value
+
     def _validate_host_and_origin(self):
-        expected_host = f"{self.server.server_address[0]}:{self.server.server_address[1]}"
-        host = self.headers.get("Host", "").strip().lower()
-        if host != expected_host.lower():
+        expected_host = (
+            f"{self.server.server_address[0]}:{self.server.server_address[1]}"
+        )
+        hosts = self.headers.get_all("Host")
+        if hosts is None or len(hosts) != 1:
+            raise BridgeError(ERROR_ORIGIN_DENIED, "Invalid Host header", 403)
+        raw_host = hosts[0]
+        if raw_host != raw_host.strip() or raw_host.lower() != expected_host.lower():
             raise BridgeError(ERROR_ORIGIN_DENIED, "Invalid Host header", 403)
 
-        origin = self.headers.get("Origin")
-        if origin is None or not origin.strip():
-            # Chrome extension service workers do not send Origin for these
-            # host-permission fetches on current Chrome versions. The extension
-            # background asserts its exact origin in this header; content
-            # scripts cannot add it because a web-page request would require a
-            # CORS preflight and its real Origin would still be rejected.
-            asserted = self.headers.get("X-VDT-Extension-Origin", "").strip()
-            if asserted:
-                if asserted not in self.bridge.allowed_origins:
-                    raise BridgeError(
-                        ERROR_ORIGIN_DENIED,
-                        "Extension origin is not allowed",
-                        403,
-                    )
-                self._cors_origin = asserted
-                return
-            if not self.bridge.allow_no_origin:
-                raise BridgeError(ERROR_ORIGIN_DENIED, "Origin is required", 403)
+        origins = self.headers.get_all("Origin")
+        if origins is not None and len(origins) != 1:
+            raise BridgeError(ERROR_ORIGIN_DENIED, "Invalid Origin header", 403)
+        asserted_values = self.headers.get_all("X-VDT-Extension-Origin")
+        if asserted_values is not None and len(asserted_values) != 1:
+            raise BridgeError(
+                ERROR_ORIGIN_DENIED,
+                "Invalid extension-origin header",
+                403,
+            )
+        asserted = asserted_values[0].strip() if asserted_values else None
+        if asserted_values and asserted != asserted_values[0]:
+            raise BridgeError(
+                ERROR_ORIGIN_DENIED,
+                "Invalid extension-origin header",
+                403,
+            )
+
+        if origins is not None and origins[0].strip():
+            origin = origins[0].strip()
+            if origin not in self.bridge.allowed_origins:
+                raise BridgeError(ERROR_ORIGIN_DENIED, "Origin is not allowed", 403)
+            if asserted is not None and asserted != origin:
+                raise BridgeError(
+                    ERROR_ORIGIN_DENIED,
+                    "Extension origin does not match Origin",
+                    403,
+                )
+            self._cors_origin = origin
             return
-        origin = origin.strip()
-        if origin not in self.bridge.allowed_origins:
-            raise BridgeError(ERROR_ORIGIN_DENIED, "Origin is not allowed", 403)
-        self._cors_origin = origin
+
+        # Chrome extension service workers may omit Origin for host-permission
+        # loopback fetches. The background asserts its exact extension origin;
+        # content scripts cannot set this header without a preflight.
+        if asserted:
+            if asserted not in self.bridge.allowed_origins:
+                raise BridgeError(
+                    ERROR_ORIGIN_DENIED,
+                    "Extension origin is not allowed",
+                    403,
+                )
+            self._cors_origin = asserted
+            return
+        if not self.bridge.allow_no_origin:
+            raise BridgeError(ERROR_ORIGIN_DENIED, "Origin is required", 403)
 
     def _require_token(self):
-        provided = self.headers.get("X-VDT-Token", "")
-        if not provided or not hmac.compare_digest(provided, self.bridge._token):
+        provided = self._single_header("X-VDT-Token")
+        if not provided:
             raise BridgeError(ERROR_UNAUTHORIZED, "Invalid bridge token", 401)
+        try:
+            expected = self.bridge._token.encode("ascii")
+            supplied = provided.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise BridgeError(
+                ERROR_UNAUTHORIZED,
+                "Invalid bridge token",
+                401,
+            ) from exc
+        if not hmac.compare_digest(expected, supplied):
+            raise BridgeError(ERROR_UNAUTHORIZED, "Invalid bridge token", 401)
+
+    def _framing_error(self, message: str, status: int = 400):
+        self.close_connection = True
+        raise BridgeError(ERROR_INVALID_REQUEST, message, status)
 
     def _read_json(self, *, allow_empty: bool = False) -> dict:
         if self.headers.get("Transfer-Encoding"):
-            raise BridgeError(ERROR_INVALID_REQUEST, "Transfer-Encoding is not supported", 400)
+            self._framing_error("Transfer-Encoding is not supported")
 
-        content_type = (self.headers.get("Content-Type") or "").lower()
-        if "application/json" not in content_type:
-            raise BridgeError(ERROR_INVALID_REQUEST, "Content-Type must be application/json", 400)
+        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            self._framing_error("Content-Type must be application/json")
 
-        raw_length = self.headers.get("Content-Length")
+        raw_length = self._single_header("Content-Length")
         if raw_length is None:
-            raise BridgeError(ERROR_INVALID_REQUEST, "Content-Length is required", 400)
+            self._framing_error("Content-Length is required")
         try:
             length = int(raw_length)
-        except (TypeError, ValueError) as exc:
-            raise BridgeError(ERROR_INVALID_REQUEST, "Invalid Content-Length", 400) from exc
+        except (TypeError, ValueError):
+            self._framing_error("Invalid Content-Length")
         if length < 0:
-            raise BridgeError(ERROR_INVALID_REQUEST, "Invalid Content-Length", 400)
+            self._framing_error("Invalid Content-Length")
         if length > self.bridge._max_body_bytes:
-            raise BridgeError(ERROR_INVALID_REQUEST, "Request body is too large", 413)
+            self._framing_error("Request body is too large", 413)
         if length == 0:
             if allow_empty:
                 return {}
-            raise BridgeError(ERROR_INVALID_REQUEST, "Request body is required", 400)
+            self._framing_error("Request body is required")
 
         data = self.rfile.read(length)
         if len(data) != length:
-            raise BridgeError(ERROR_INVALID_REQUEST, "Incomplete request body", 400)
+            self._framing_error("Incomplete request body")
         if not data:
             if allow_empty:
                 return {}
             raise BridgeError(ERROR_INVALID_REQUEST, "Request body is required", 400)
         try:
-            value = json.loads(data.decode("utf-8"))
+            value = json.loads(
+                data.decode("utf-8"),
+                object_pairs_hook=_reject_duplicate_keys,
+            )
         except (UnicodeDecodeError, ValueError) as exc:
             raise BridgeError(ERROR_INVALID_REQUEST, "Invalid JSON body", 400) from exc
         if not isinstance(value, dict):
@@ -669,6 +772,8 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Vary", "Origin")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         if self._cors_origin is not None:
             self.send_header("Access-Control-Allow-Origin", self._cors_origin)
 

@@ -44,7 +44,18 @@ The token is sent by the background service worker in the `X-VDT-Token`
 header. It is never sent to a page or content script. Chrome Service Workers
 may omit `Origin` for host-permission loopback fetches, so the background also
 asserts its exact extension origin in `X-VDT-Extension-Origin`; the bridge
-accepts that value only when it is in the exact allowlist.
+accepts that value only when it is in the exact allowlist. The bridge still
+requires the token for every sensitive endpoint; the origin header is not an
+authentication substitute. It binds only `127.0.0.1` and rejects any Host header
+that is not the exact bound loopback authority, including DNS-rebinding
+hostnames and duplicate Host headers.
+
+Resolve and referer URLs are restricted to absolute HTTP/HTTPS URLs. Private,
+loopback, link-local, multicast, reserved, IPv4-mapped IPv6 and translation IP
+literals are rejected. Hostnames are canonicalized with IDNA/UTS #46 and the
+canonical URL is passed to the HTTP client, so the validator and client agree on
+the authority. Hostname resolution and redirect pinning remain the next
+network-egress milestone.
 
 If VDT is not running, use **Open VDT**. If the bridge is reachable, this asks
 the app to focus its window; otherwise it attempts the user-level

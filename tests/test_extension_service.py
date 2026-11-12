@@ -187,8 +187,23 @@ def test_resolve_rejects_invalid_url(tmp_path):
     service, _, _ = make_service(tmp_path)
 
     async def scenario():
+        for url in (
+            "file:///tmp/video",
+            "http://127.0.0.1/video",
+            "http://10.0.0.1/video",
+            "http://[::1]/video",
+            "http://2130706433/video",
+            "http://localhost/video",
+        ):
+            with pytest.raises(BridgeError) as error:
+                await service.start_resolve(url)
+            assert error.value.code == ERROR_INVALID_URL
+
         with pytest.raises(BridgeError) as error:
-            await service.start_resolve("file:///tmp/video")
+            await service.start_resolve(
+                "https://example.test/video",
+                "http://192.168.1.1/page",
+            )
         assert error.value.code == ERROR_INVALID_URL
 
     asyncio.run(scenario())

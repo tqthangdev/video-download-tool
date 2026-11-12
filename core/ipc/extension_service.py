@@ -14,8 +14,6 @@ import os
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.parse import urlparse
-
 from core.download.format_selector import build_choices
 from core.engine import (
     ADD_ENGINE_STOPPING,
@@ -30,6 +28,7 @@ from core.ipc.credentials import (
     origin_for_url,
     validate_cookie_payload,
 )
+from core.ipc.url_policy import validate_public_url
 from core.ipc.models import (
     ERROR_CHOICE_NOT_FOUND,
     ERROR_COOKIE_STORAGE,
@@ -65,7 +64,6 @@ logger = logging.getLogger(__name__)
 MAX_CONCURRENT_RESOLVES = 2
 MAX_PENDING_RESOLVES = 10
 DEFAULT_RESOLVE_TIMEOUT = 180.0
-MAX_URL_LENGTH = 4096
 _TERMINAL = {RESOLVE_COMPLETED, RESOLVE_FAILED, RESOLVE_CANCELLED, RESOLVE_EXPIRED}
 _ACTIVE = {RESOLVE_PENDING, RESOLVE_PROCESSING}
 
@@ -714,13 +712,14 @@ class ExtensionService:
 
     @staticmethod
     def _validate_url(url: str) -> str:
-        value = str(url or "").strip()
-        if not value or len(value) > MAX_URL_LENGTH:
-            raise BridgeError(ERROR_INVALID_URL, "Invalid video URL", 400)
-        parsed = urlparse(value)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise BridgeError(ERROR_INVALID_URL, "Only HTTP/HTTPS URLs are allowed", 400)
-        return value
+        try:
+            return validate_public_url(url)
+        except ValueError as exc:
+            raise BridgeError(
+                ERROR_INVALID_URL,
+                "Invalid or unsafe video URL",
+                400,
+            ) from exc
 
     @staticmethod
     def _validate_referer(referer: str | None) -> str | None:
@@ -729,12 +728,14 @@ class ExtensionService:
         value = str(referer).strip()
         if not value:
             return None
-        if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
-            raise BridgeError(ERROR_INVALID_URL, "Invalid referer", 400)
-        parsed = urlparse(value)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise BridgeError(ERROR_INVALID_URL, "Invalid referer", 400)
-        return value
+        try:
+            return validate_public_url(value)
+        except ValueError as exc:
+            raise BridgeError(
+                ERROR_INVALID_URL,
+                "Invalid or unsafe referer",
+                400,
+            ) from exc
 
     def _validate_download_path(self, value, *, create: bool = False) -> str:
         text = str(value or "").strip()

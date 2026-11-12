@@ -9,11 +9,14 @@ from http.client import HTTPConnection
 from pathlib import Path
 
 import pytest
+import requests
+from urllib3.util import parse_url
 
 from core.download.format_selector import AUDIO, VIDEO, VideoFormat, VideoInfo
 from core.engine import STATE_IDLE
 from core.ipc.bridge import BridgeServer
 from core.ipc.extension_service import ExtensionService
+from core.ipc.url_policy import validate_public_url
 from core.ipc.models import (
     ERROR_CHOICE_NOT_FOUND,
     ERROR_ENGINE_STOPPING,
@@ -105,6 +108,82 @@ class FakeService:
 
     async def shutdown(self):
         return None
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("http://example.com/", "http://example.com/"),
+        ("https://sub.example.com/path?token=x#frag", "https://sub.example.com/path?token=x#frag"),
+        ("https://example.com./", "https://example.com/"),
+        ("https://xn--bcher-kva.example/", "https://xn--bcher-kva.example/"),
+        ("http://8.8.8.8/", "http://8.8.8.8/"),
+        ("http://faß.de/", "http://xn--fa-hia.de/"),
+        ("http://example。com/", "http://example.com/"),
+        ("http://example．com/", "http://example.com/"),
+        ("http://example｡com/", "http://example.com/"),
+        ("http://例え.テスト/", "http://xn--r8jz45g.xn--zckzah/"),
+        ("http://EXAMPLE.COM./", "http://example.com/"),
+        ("http://[2001:4860:4860::8888]/", "http://[2001:4860:4860::8888]/"),
+    ],
+)
+def test_url_policy_canonicalizes_hostname_and_matches_client(url, expected):
+    canonical = validate_public_url(url)
+    assert canonical == expected
+    prepared = requests.Request("GET", canonical).prepare()
+    assert parse_url(prepared.url).host == parse_url(expected).host
+
+
+def test_url_policy_preserves_signed_path_and_query():
+    canonical = validate_public_url(
+        "https://example.com./media%20clip?token=a%2Fb&sig=keep#frag"
+    )
+    assert canonical == "https://example.com/media%20clip?token=a%2Fb&sig=keep#frag"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///tmp/video.mp4",
+        "data:video/mp4;base64,AAAA",
+        "javascript:alert(1)",
+        "ftp://example.com/video.mp4",
+        "http://",
+        "http:///video.mp4",
+        "http://user:pass@example.com/video.mp4",
+        "http://example.com:",
+        "http://example.com:0/",
+        "http://example.com:99999/",
+        "http://example.com:bad/",
+        "http://example.com\\@evil/",
+        "http://127.0.0.1/video.mp4",
+        "http://10.0.0.1/video.mp4",
+        "http://100.64.0.1/video.mp4",
+        "http://169.254.1.1/video.mp4",
+        "http://192.168.1.1/video.mp4",
+        "http://224.0.0.1/video.mp4",
+        "http://[::1]/video.mp4",
+        "http://[fc00::1]/video.mp4",
+        "http://[fe80::1]/video.mp4",
+        "http://[::ffff:127.0.0.1]/video.mp4",
+        "http://[::ffff:8.8.8.8]/video.mp4",
+        "http://2130706433/video.mp4",
+        "http://0x7f000001/video.mp4",
+        "http://0177.0.0.1/video.mp4",
+        "http://127.1/video.mp4",
+        "http://localhost/video.mp4",
+        "http://foo.localhost/video.mp4",
+        "http://xn--/video.mp4",
+        "http://-bad.example/video.mp4",
+        "http://bad-.example/video.mp4",
+        "http://a..b/video.mp4",
+        "http://example.com/\x01video.mp4",
+        "https://example.com/" + ("a" * 5000),
+    ],
+)
+def test_url_policy_rejects_unsafe_or_ambiguous_urls(url):
+    with pytest.raises(ValueError):
+        validate_public_url(url)
 
 
 def make_bridge(loop, service=None, **kwargs):
@@ -264,7 +343,7 @@ def test_health_auth_origin_and_cors(loop_runner):
         assert status == 401
         assert json_data(raw)["error"]["code"] == ERROR_UNAUTHORIZED
 
-        status, _, raw = call(
+        status, headers, raw = call(
             bridge,
             "GET",
             "/api/v1/settings",
@@ -272,6 +351,7 @@ def test_health_auth_origin_and_cors(loop_runner):
         )
         assert status == 403
         assert json_data(raw)["error"]["code"] == "origin_denied"
+        assert "Access-Control-Allow-Origin" not in headers
 
         status, _, raw = call(bridge, "GET", "/api/v1/health", origin=None)
         assert status == 403
@@ -371,6 +451,306 @@ def test_options_and_host_validation(loop_runner):
             assert json_data(raw)["error"]["code"] == "origin_denied"
         finally:
             conn.close()
+    finally:
+        bridge.stop()
+
+
+def test_origin_and_extension_origin_must_agree(loop_runner):
+    bridge = make_bridge(loop_runner.loop)
+    host = f"127.0.0.1:{bridge.port}"
+
+    def request(origin: str | None, fallback: str | None):
+        lines = [
+            "GET /api/v1/health HTTP/1.1",
+            f"Host: {host}",
+        ]
+        if origin is not None:
+            lines.append(f"Origin: {origin}")
+        if fallback is not None:
+            lines.append(f"X-VDT-Extension-Origin: {fallback}")
+        lines.append("Connection: close")
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+
+    try:
+        assert raw_request(bridge, request(ORIGIN, None))[0] == 200
+        assert raw_request(bridge, request(ORIGIN, ORIGIN))[0] == 200
+        assert raw_request(bridge, request(ORIGIN, "https://attacker.example"))[0] == 403
+        assert raw_request(bridge, request(ORIGIN, ""))[0] == 403
+        assert raw_request(bridge, request("https://attacker.example", ORIGIN))[0] == 403
+        assert raw_request(bridge, request(None, ORIGIN))[0] == 200
+        assert raw_request(bridge, request(None, "https://attacker.example"))[0] == 403
+
+        duplicate_fallback = (
+            "GET /api/v1/health HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"Origin: {ORIGIN}\r\n"
+            f"X-VDT-Extension-Origin: {ORIGIN}\r\n"
+            f"X-VDT-Extension-Origin: {ORIGIN}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        assert raw_request(bridge, duplicate_fallback)[0] == 403
+
+        duplicate_origin = (
+            "GET /api/v1/health HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"Origin: {ORIGIN}\r\n"
+            f"Origin: {ORIGIN}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        assert raw_request(bridge, duplicate_origin)[0] == 403
+    finally:
+        bridge.stop()
+
+
+def test_host_header_is_exact_and_unique(loop_runner):
+    bridge = make_bridge(loop_runner.loop)
+    expected = f"127.0.0.1:{bridge.port}"
+
+    def request(host_lines: str, extra: str = "") -> bytes:
+        return (
+            "GET /api/v1/health HTTP/1.1\r\n"
+            f"{host_lines}"
+            f"Origin: {ORIGIN}\r\n"
+            f"{extra}"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+
+    try:
+        status, _ = raw_request(
+            bridge,
+            request(f"Host: {expected}\r\n"),
+        )
+        assert status == 200
+
+        for host_lines in (
+            "",
+            "Host: localhost:47821\r\n",
+            "Host: attacker.example:47821\r\n",
+            f"Host: 127.0.0.1:{bridge.port + 1}\r\n",
+            f"Host: {expected}@evil.example\r\n",
+            f"Host: {expected}\r\nHost: {expected}\r\n",
+        ):
+            status, body = raw_request(bridge, request(host_lines))
+            assert status == 403, (host_lines, body)
+
+        status, _ = raw_request(
+            bridge,
+            request(
+                f"Host: {expected}\r\n",
+                "X-Forwarded-Host: attacker.example\r\n",
+            ),
+        )
+        assert status == 200
+    finally:
+        bridge.stop()
+
+
+def test_bridge_rejects_non_loopback_bind():
+    with pytest.raises(BridgeError):
+        BridgeServer(
+            FakeService(),
+            token=TOKEN,
+            allowed_origins={ORIGIN},
+            host="0.0.0.0",
+            port=0,
+        )
+
+
+def test_framing_errors_close_connection(loop_runner):
+    bridge = make_bridge(loop_runner.loop)
+    host = f"127.0.0.1:{bridge.port}"
+    health = (
+        f"GET /api/v1/health HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        f"Origin: {ORIGIN}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii")
+
+    def exchange(payload: bytes, timeout=2.0) -> bytes:
+        with socket.create_connection(("127.0.0.1", bridge.port), timeout=2) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(payload)
+            chunks = []
+            try:
+                while True:
+                    chunk = sock.recv(8192)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            except socket.timeout:
+                pass
+        return b"".join(chunks)
+
+    try:
+        duplicate_length = (
+            f"POST /api/v1/resolve HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"Origin: {ORIGIN}\r\n"
+            f"X-VDT-Token: {TOKEN}\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: 2\r\n"
+            "Content-Length: 2\r\n"
+            "Connection: keep-alive\r\n\r\n"
+        ).encode("ascii") + b"{}" + health
+        response = exchange(duplicate_length)
+        assert response.startswith(b"HTTP/1.1 400")
+        assert b"Connection: close" in response
+        assert b"501 Unsupported method" not in response
+        assert response.count(b"HTTP/1.1") == 1
+
+        te_payload = (
+            f"POST /api/v1/resolve HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"Origin: {ORIGIN}\r\n"
+            f"X-VDT-Token: {TOKEN}\r\n"
+            "Content-Type: application/json\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Content-Length: 2\r\n"
+            "Connection: keep-alive\r\n\r\n"
+        ).encode("ascii") + b"{}" + health
+        response = exchange(te_payload)
+        assert response.startswith(b"HTTP/1.1 400")
+        assert b"Connection: close" in response
+        assert b"501 Unsupported method" not in response
+        assert response.count(b"HTTP/1.1") == 1
+
+        oversized = (
+            f"POST /api/v1/resolve HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"Origin: {ORIGIN}\r\n"
+            f"X-VDT-Token: {TOKEN}\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: 70000\r\n"
+            "Connection: keep-alive\r\n\r\n"
+        ).encode("ascii")
+        response = exchange(oversized)
+        assert response.startswith(b"HTTP/1.1 413")
+        assert b"Connection: close" in response
+
+        valid = (
+            f"GET /api/v1/health HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"Origin: {ORIGIN}\r\n"
+            "Connection: keep-alive\r\n\r\n"
+            f"GET /api/v1/health HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"Origin: {ORIGIN}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        response = exchange(valid)
+        assert response.count(b"HTTP/1.1 200") == 2
+    finally:
+        bridge.stop()
+
+
+def test_old_token_is_rejected_after_regeneration(loop_runner):
+    old = make_bridge(loop_runner.loop)
+    new = BridgeServer(
+        FakeService(),
+        token="new-token",
+        allowed_origins={ORIGIN},
+        loop=loop_runner.loop,
+        port=0,
+    )
+    new.start()
+    try:
+        status, _, _ = call(new, "GET", "/api/v1/settings", token=TOKEN)
+        assert status == 401
+        status, _, _ = call(new, "GET", "/api/v1/settings", token="new-token")
+        assert status == 200
+    finally:
+        old.stop()
+        new.stop()
+
+
+def test_token_is_required_and_cannot_be_duplicated(loop_runner):
+    bridge = make_bridge(loop_runner.loop)
+    expected_host = f"127.0.0.1:{bridge.port}"
+    try:
+        request = (
+            "GET /api/v1/settings HTTP/1.1\r\n"
+            f"Host: {expected_host}\r\n"
+            f"Origin: {ORIGIN}\r\n"
+            f"X-VDT-Token: {TOKEN}\r\n"
+            f"X-VDT-Token: {TOKEN}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        status, body = raw_request(bridge, request)
+        assert status == 401
+        assert json_data(body)["error"]["code"] == ERROR_UNAUTHORIZED
+    finally:
+        bridge.stop()
+
+
+def test_non_ascii_token_is_a_normal_auth_failure(loop_runner):
+    bridge = make_bridge(loop_runner.loop)
+    expected_host = f"127.0.0.1:{bridge.port}"
+    prefix = (
+        "GET /api/v1/settings HTTP/1.1\r\n"
+        f"Host: {expected_host}\r\n"
+        f"Origin: {ORIGIN}\r\n"
+    ).encode("ascii")
+    suffix = b"Connection: close\r\n\r\n"
+    try:
+        for token in ("é".encode("utf-8"), "😀".encode("utf-8"), b"\xff"):
+            status, body = raw_request(
+                bridge,
+                prefix + b"X-VDT-Token: " + token + b"\r\n" + suffix,
+            )
+            assert status == 401
+            assert json_data(body)["error"]["code"] == ERROR_UNAUTHORIZED
+    finally:
+        bridge.stop()
+
+
+def test_resolve_rejects_ambiguous_fields_and_urls(loop_runner):
+    bridge = make_bridge(loop_runner.loop)
+    try:
+        status, _, raw = call(
+            bridge,
+            "POST",
+            "/api/v1/resolve",
+            body={"url": "http://127.0.0.1/video.mp4"},
+        )
+        assert status == 400
+        assert json_data(raw)["error"]["code"] == ERROR_INVALID_URL
+
+        status, _, raw = call(
+            bridge,
+            "POST",
+            "/api/v1/resolve",
+            raw_body=b'{"url":"https://example.com/a","url":"https://example.com/b"}',
+        )
+        assert status == 400
+        assert json_data(raw)["error"]["code"] == "invalid_request"
+
+        status, _, raw = call(
+            bridge,
+            "POST",
+            "/api/v1/resolve",
+            body={"url": "https://example.com/video", "unexpected": True},
+        )
+        assert status == 400
+        assert json_data(raw)["error"]["code"] == "invalid_request"
+
+        status, _, raw = call(
+            bridge,
+            "PUT",
+            "/api/v1/settings",
+            body={"download_path": "/tmp", "unexpected": True},
+        )
+        assert status == 400
+        assert json_data(raw)["error"]["code"] == "invalid_request"
+
+        status, _, raw = call(
+            bridge,
+            "POST",
+            "/api/v1/resolve",
+            body={"url": "https://example.com/video"},
+            extra_headers={"Content-Type": "application/jsonp"},
+        )
+        assert status == 400
+        assert json_data(raw)["error"]["code"] == "invalid_request"
     finally:
         bridge.stop()
 
