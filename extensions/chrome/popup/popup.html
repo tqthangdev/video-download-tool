@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Video Download Tool</title>
+    <link rel="stylesheet" href="popup.css">
+  </head>
+  <body>
+    <header class="header">
+      <div class="brand">
+        <img src="../icons/32.png" alt="" width="24" height="24">
+        <div>
+          <h1>Video Download Tool</h1>
+          <p class="subtitle">Chrome Extension</p>
+        </div>
+      </div>
+      <span id="status-badge" class="badge neutral">Checking…</span>
+    </header>
+
+    <main>
+      <section class="card">
+        <h2>Connection</h2>
+        <div id="connection-status" class="status-line">Checking bridge…</div>
+        <div id="connection-detail" class="hint" role="status"></div>
+
+        <label for="token">Bridge token</label>
+        <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the token from VDT">
+
+        <label for="port">Bridge port</label>
+        <input id="port" type="number" min="1" max="65535" inputmode="numeric" value="47821">
+
+        <div class="actions">
+          <button id="connect" class="primary" type="button">Connect</button>
+          <button id="forget" class="secondary" type="button">Forget</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Download path</h2>
+        <label for="download-path">Current folder</label>
+        <input id="download-path" type="text" spellcheck="false" placeholder="Waiting for VDT…">
+        <div class="actions">
+          <button id="save-path" class="secondary" type="button">Save path</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Page actions</h2>
+        <button id="download-page" class="primary wide" type="button">Download current page</button>
+        <button id="open-app" class="secondary wide" type="button">Open VDT</button>
+        <div id="page-message" class="hint" role="status"></div>
+      </section>
+    </main>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "Video Download Tool",
+  "version": "1.0.0",
+  "description": "Send supported videos from the current page or video element to the Video Download Tool desktop app.",
+  "minimum_chrome_version": "102",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwFBqCD3lzsSAtw5psa9ic5oHeOjHQYAS3Dkog9uKMMQVR7BCfs5aFGxnl01UYIrkaxSBquysijIonkp6Caff30C4bdpeMJONUYsftdSeppNRmET00Z5cDnf3ooMJfvXtHGC+1fnxT//Ml4/dAEDzcKxZHMyu6rq7t0SKWQnU9St0xIeYvlppgxQcY0T3RIRBHxBn52WGYincZpIoHBxXRCSu6VPYSnOdxKrJqcFd2rwoRvPJDydw4dSjAShFq3i4RIZ1pPWC5P2I4COlr2Usw1NMlyY+AtLGDcrmuHtNwlpelZNLfEcRJbb/HaR+iMyRrHM3Yv8dQpOAYs5+MgVodQIDAQAB",
+  "permissions": [
+    "contextMenus",
+    "storage",
+    "scripting",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Video Download Tool",
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png",
+      "128": "icons/128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  }
+}

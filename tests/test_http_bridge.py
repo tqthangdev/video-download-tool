@@ -285,6 +285,44 @@ def test_allow_no_origin_is_explicit_test_mode(loop_runner):
         bridge.stop()
 
 
+def test_extension_origin_header_fallback(loop_runner):
+    bridge = make_bridge(loop_runner.loop)
+    try:
+        status, _, raw = call(
+            bridge,
+            "GET",
+            "/api/v1/health",
+            token=None,
+            origin=None,
+            extra_headers={"X-VDT-Extension-Origin": ORIGIN},
+        )
+        assert status == 200
+        assert json_data(raw)["ok"] is True
+
+        status, _, raw = call(
+            bridge,
+            "GET",
+            "/api/v1/settings",
+            origin=None,
+            extra_headers={"X-VDT-Extension-Origin": ORIGIN},
+        )
+        assert status == 200
+        assert json_data(raw)["data"]["download_path"] == "/downloads"
+
+        status, _, raw = call(
+            bridge,
+            "GET",
+            "/api/v1/health",
+            token=None,
+            origin=None,
+            extra_headers={"X-VDT-Extension-Origin": "chrome-extension://wrong"},
+        )
+        assert status == 403
+        assert json_data(raw)["error"]["code"] == "origin_denied"
+    finally:
+        bridge.stop()
+
+
 def test_options_and_host_validation(loop_runner):
     bridge = make_bridge(loop_runner.loop)
     try:
@@ -297,7 +335,7 @@ def test_options_and_host_validation(loop_runner):
         assert status == 204
         assert headers["Access-Control-Allow-Origin"] == ORIGIN
         assert headers["Access-Control-Allow-Headers"] == (
-            "Content-Type, X-VDT-Token, Idempotency-Key"
+            "Content-Type, X-VDT-Token, X-VDT-Extension-Origin, Idempotency-Key"
         )
         assert "GET, POST, PUT, DELETE, OPTIONS" in headers["Access-Control-Allow-Methods"]
 

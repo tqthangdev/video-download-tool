@@ -47,7 +47,9 @@ DEFAULT_RATE_LIMIT = 120
 DEFAULT_RATE_WINDOW = 60.0
 REQUEST_SOCKET_TIMEOUT = 10.0
 _RESOLVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
-_CORS_HEADERS = "Content-Type, X-VDT-Token, Idempotency-Key"
+_CORS_HEADERS = (
+    "Content-Type, X-VDT-Token, X-VDT-Extension-Origin, Idempotency-Key"
+)
 _CORS_METHODS = "GET, POST, PUT, DELETE, OPTIONS"
 
 
@@ -559,6 +561,21 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
 
         origin = self.headers.get("Origin")
         if origin is None or not origin.strip():
+            # Chrome extension service workers do not send Origin for these
+            # host-permission fetches on current Chrome versions. The extension
+            # background asserts its exact origin in this header; content
+            # scripts cannot add it because a web-page request would require a
+            # CORS preflight and its real Origin would still be rejected.
+            asserted = self.headers.get("X-VDT-Extension-Origin", "").strip()
+            if asserted:
+                if asserted not in self.bridge.allowed_origins:
+                    raise BridgeError(
+                        ERROR_ORIGIN_DENIED,
+                        "Extension origin is not allowed",
+                        403,
+                    )
+                self._cors_origin = asserted
+                return
             if not self.bridge.allow_no_origin:
                 raise BridgeError(ERROR_ORIGIN_DENIED, "Origin is required", 403)
             return
