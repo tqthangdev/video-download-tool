@@ -44,6 +44,27 @@ export function validateHttpUrl(value, label = "URL") {
   return String(value);
 }
 
+export function validateOrigin(value) {
+  let url;
+  try {
+    url = new URL(String(value));
+  } catch {
+    throw new VdtApiError("invalid_origin", "Website origin is invalid.");
+  }
+  if (
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    !url.hostname ||
+    url.username ||
+    url.password ||
+    url.pathname !== "/" ||
+    url.search ||
+    url.hash
+  ) {
+    throw new VdtApiError("invalid_origin", "Website origin is invalid.");
+  }
+  return url.origin;
+}
+
 function errorFromPayload(payload, status) {
   const error = payload && typeof payload === "object" ? payload.error : null;
   if (error && typeof error === "object") {
@@ -136,10 +157,13 @@ export class VdtApi {
     return this._request("/health", { auth: false });
   }
 
-  resolve(url, referer) {
+  resolve(url, referer, cookies) {
     const payload = { url: validateHttpUrl(url) };
     if (referer) {
       payload.referer = validateHttpUrl(referer, "Referer");
+    }
+    if (Array.isArray(cookies) && cookies.length) {
+      payload.cookies = cookies;
     }
     return this._request("/resolve", { method: "POST", body: payload });
   }
@@ -178,6 +202,14 @@ export class VdtApi {
         choice_id: choiceId,
         auto_start: Boolean(autoStart),
       },
+    });
+  }
+
+  revokeCredentials(origin) {
+    const normalized = validateOrigin(origin);
+    return this._request("/credentials/revoke", {
+      method: "POST",
+      body: { origin: normalized },
     });
   }
 

@@ -15,7 +15,7 @@ from core.utils import format_size
 
 ROW_HEIGHT = 40
 
-TERMINAL_STATUSES = ("Done", "Invalid stream")
+TERMINAL_STATUSES = ("Done", "Invalid stream", "Credential expired")
 
 
 class RightPanel(QWidget):

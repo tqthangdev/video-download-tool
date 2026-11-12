@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import stat
 import threading
 import time
 from pathlib import Path
@@ -17,6 +19,7 @@ from core.engine import (
     STATE_RUNNING,
     STATE_STOPPING,
 )
+from core.ipc.credentials import CredentialStore
 from core.ipc.extension_service import (
     ExtensionService,
     MAX_CONCURRENT_RESOLVES,
@@ -740,6 +743,184 @@ def test_cancel_many_and_shutdown_late_completion(tmp_path):
         assert late_callbacks == []
 
     asyncio.run(late_shutdown())
+
+
+class CookieClient(FakeClient):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.cookie_file = None
+
+    def extract(self, url, referer=None, cookie_file=None):
+        self.cookie_file = cookie_file
+        return super().extract(url, referer)
+
+
+def cookie_payload():
+    return [
+        {
+            "domain": ".example.test",
+            "hostOnly": False,
+            "httpOnly": True,
+            "name": "session",
+            "path": "/",
+            "secure": True,
+            "value": "cookie-secret",
+            "expirationDate": time.time() + 3600,
+        }
+    ]
+
+
+def test_extension_resolve_credential_transfers_to_enqueued_job(tmp_path):
+    client = CookieClient()
+    store = CredentialStore(tmp_path / "credentials")
+    service, _, _ = make_service(
+        tmp_path,
+        client=client,
+        credential_store=store,
+    )
+
+    async def scenario():
+        view = await service.start_resolve(
+            "https://example.test/video",
+            "https://example.test/",
+            cookie_payload(),
+        )
+        completed = await wait_for_status(service, view["resolve_id"], {"completed"})
+        assert client.cookie_file
+        credential = Path(client.cookie_file)
+        assert credential.is_file()
+        if os.name != "nt":
+            assert stat.S_IMODE(credential.stat().st_mode) == 0o600
+
+        choice_id = completed["formats"][0]["choice_id"]
+        result = await service.enqueue("session", choice_id, "op-cookie")
+        assert result.result == "queued"
+        session = service._resolve_store.get(view["resolve_id"])
+        assert session.cookie_file is None
+        job = service._engine.jobs[-1]
+        assert job.selected_format["cookie_file"] == str(credential)
+        assert job.selected_format["cookie_expires_at"] > time.time()
+        assert credential.is_file()
+        store.delete(credential)
+
+    asyncio.run(scenario())
+
+
+def test_revoke_site_credentials_clears_only_matching_resolve(tmp_path):
+    client = CookieClient()
+    store = CredentialStore(tmp_path / "credentials")
+    service, _, _ = make_service(
+        tmp_path,
+        client=client,
+        credential_store=store,
+    )
+
+    def payload(domain):
+        value = cookie_payload()[0]
+        value["domain"] = domain
+        return [value]
+
+    async def scenario():
+        first = await service.start_resolve(
+            "https://example.test/video",
+            "https://example.test/",
+            payload(".example.test"),
+        )
+        first_done = await wait_for_status(service, first["resolve_id"], {"completed"})
+        first_file = Path(client.cookie_file)
+        second = await service.start_resolve(
+            "https://other.example/video",
+            "https://other.example/",
+            payload(".other.example"),
+        )
+        await wait_for_status(service, second["resolve_id"], {"completed"})
+        second_file = Path(client.cookie_file)
+        assert first_file != second_file
+
+        result = await service.revoke_site_credentials("https://example.test")
+        assert result["revoked_resolves"] == 1
+        assert not first_file.exists()
+        assert second_file.exists()
+        assert (await service.get_resolve(first["resolve_id"]))["status"] == "failed"
+        with pytest.raises(BridgeError) as error:
+            await service.enqueue(
+                "session",
+                first_done["formats"][0]["choice_id"],
+                "op-revoked",
+            )
+        assert error.value.code == ERROR_RESOLVE_FAILED
+        store.delete(second_file)
+
+    asyncio.run(scenario())
+
+
+def test_completed_resolve_credential_expires_when_not_enqueued(tmp_path):
+    client = CookieClient()
+    store = CredentialStore(tmp_path / "credentials")
+    service, _, _ = make_service(
+        tmp_path,
+        client=client,
+        credential_store=store,
+        resolve_store=ResolveStore(ttl=0.1),
+    )
+
+    async def scenario():
+        view = await service.start_resolve(
+            "https://example.test/video",
+            "https://example.test/",
+            cookie_payload(),
+        )
+        await wait_for_status(service, view["resolve_id"], {"completed"})
+        credential = Path(client.cookie_file)
+        assert credential.exists()
+        assert service._cookie_timers
+        await asyncio.sleep(2.0)
+        assert not credential.exists()
+
+    asyncio.run(scenario())
+
+
+def test_extension_resolve_failure_and_cancel_cleanup_credentials(tmp_path):
+    failed_client = CookieClient(error=RuntimeError("failed"))
+    store = CredentialStore(tmp_path / "credentials")
+    service, _, _ = make_service(
+        tmp_path,
+        client=failed_client,
+        credential_store=store,
+    )
+
+    async def failure():
+        view = await service.start_resolve(
+            "https://example.test/video",
+            "https://example.test/",
+            cookie_payload(),
+        )
+        await wait_for_status(service, view["resolve_id"], {"failed"})
+        assert failed_client.cookie_file
+        assert not Path(failed_client.cookie_file).exists()
+
+    asyncio.run(failure())
+
+    blocking = CookieClient(block=True)
+    cancel_service, _, _ = make_service(
+        tmp_path,
+        client=blocking,
+        credential_store=store,
+    )
+
+    async def cancellation():
+        view = await cancel_service.start_resolve(
+            "https://example.test/video",
+            "https://example.test/",
+            cookie_payload(),
+        )
+        await asyncio.to_thread(blocking.entered.wait, 1)
+        assert blocking.cookie_file
+        await cancel_service.cancel_resolve(view["resolve_id"])
+        assert not Path(blocking.cookie_file).exists()
+        blocking.release.set()
+
+    asyncio.run(cancellation())
 
 
 def test_shutdown_cancels_active_resolve_quickly(tmp_path):

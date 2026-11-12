@@ -80,7 +80,7 @@ Both launchers install the dependencies automatically if they are missing. Or ru
 
 | Key | In Settings | Description |
 | :--- | :--- | :--- |
-| `max_workers` | yes | How many downloads run in parallel |
+| `max_workers` | yes | Maximum downloads running in parallel; late jobs use free worker slots while a run is active |
 | `download_path` | yes | Default output folder |
 | `default_video_quality` | yes | Quality pre-selected in the preview and for batch import (e.g. `720p`) |
 | `default_audio_bitrate` | yes | MP3 bitrate pre-selected in the preview and used by **Auto convert to mp3** |
@@ -128,6 +128,39 @@ socks5h://127.0.0.1:9050
 ```
 
 `socks5h` resolves DNS through Tor as well; `socks5` resolves locally. If no Tor binary is available, Auto keeps running the normal path (the blocked link stays failed) and On warns.
+
+### Browser login cookies (Chrome extension)
+
+The Chrome extension can use the user's existing Chrome login session for one
+website at a time. Cookie access is optional and is never requested at install
+or on normal anonymous downloads:
+
+- The user grants `cookies` + one exact website origin from the extension popup.
+- The background worker reads only that website's cookies with
+  `chrome.cookies.getAll({url})` and sends them over the authenticated loopback
+  Bridge. Cookie values never go to the content script, overlay, DOM, extension
+  storage, URL or logs.
+- VDT stores a random, owner-only Netscape cookie file under
+  `data/credentials/` (directory `0700`, file `0600`) and applies it only to the
+  matching resolve/job. The file is removed when the job finishes, fails, is
+  cancelled, is cleared, or the resolve/session expires. A queued/paused job
+  keeps it for at most **7 days** from ownership transfer; unreferenced files
+  are removed after a **24-hour orphan TTL**. Startup and periodic sweeps are
+  reference-aware (all session databases plus live resolve sessions), so a valid
+  Job credential is never treated as an orphan just because it is old.
+- Revoking the website permission stops all future extraction and asks VDT to
+  invalidate unused resolve snapshots and queued/paused Jobs for that exact
+  origin. If the bridge is unavailable the extension keeps only the origin in a
+  local retry queue and reports cleanup as pending. A running download keeps its
+  snapshot until it ends; the UI reports that count instead of claiming complete
+  revocation.
+- Partitioned cookies are rejected rather than approximated.
+- Pairing tokens and cookie permissions are independent. Regenerating/forgetting
+  the bridge token does not create cookies; already queued jobs keep their
+  job-bound credential snapshot until completion unless that website permission
+  is revoked.
+
+See `extensions/chrome/README.md` for the permission and manual-test checklist.
 
 ### Browser fallback (JavaScript / iframe players)
 
@@ -205,6 +238,7 @@ assets/                 bundled assets, grouped by purpose:
     trash.svg               queue row delete icon
   images/                 loading.gif spinner
 data/ logs/             runtime state (config, sessions, learned hosts, logs)
+  credentials/          short-lived owner-only cookie files for extension jobs
 docs/                   this README, flow.md (behaviour spec), feedback.md
 scripts/                build.py + setup.sh / setup.ps1 (dev + first-run install)
 tools/                  standalone diagnostics (frag_test, run_proxy, fetch_vendor)

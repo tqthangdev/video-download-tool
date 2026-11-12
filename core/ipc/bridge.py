@@ -452,13 +452,21 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 body = self._read_json()
                 url = body.get("url")
                 referer = body.get("referer")
+                cookies = body.get("cookies")
                 if not isinstance(url, str):
                     raise BridgeError(ERROR_INVALID_REQUEST, "url is required", 400)
                 if referer is not None and not isinstance(referer, str):
                     raise BridgeError(ERROR_INVALID_REQUEST, "referer must be a string", 400)
-                result = self.bridge._call_service(
-                    self.bridge._service.start_resolve(url, referer)
-                )
+                if cookies is not None and not isinstance(cookies, list):
+                    raise BridgeError(ERROR_INVALID_REQUEST, "cookies must be an array", 400)
+                if cookies is None:
+                    result = self.bridge._call_service(
+                        self.bridge._service.start_resolve(url, referer)
+                    )
+                else:
+                    result = self.bridge._call_service(
+                        self.bridge._service.start_resolve(url, referer, cookies)
+                    )
                 self._send_json(HTTPStatus.ACCEPTED, result)
                 return
 
@@ -538,6 +546,25 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.OK, result)
                     return
                 raise BridgeError(ERROR_INVALID_REQUEST, "Method not allowed", 405)
+
+            if path == f"{API_PREFIX}/credentials/revoke":
+                if method != "POST":
+                    raise BridgeError(ERROR_INVALID_REQUEST, "Method not allowed", 405)
+                body = self._read_json()
+                if set(body) - {"origin"}:
+                    raise BridgeError(
+                        ERROR_INVALID_REQUEST,
+                        "revoke accepts only an origin",
+                        400,
+                    )
+                origin = body.get("origin")
+                if not isinstance(origin, str) or not origin.strip():
+                    raise BridgeError(ERROR_INVALID_REQUEST, "origin is required", 400)
+                result = self.bridge._call_service(
+                    self.bridge._service.revoke_site_credentials(origin)
+                )
+                self._send_json(HTTPStatus.OK, result)
+                return
 
             if path == f"{API_PREFIX}/open":
                 if method != "POST":

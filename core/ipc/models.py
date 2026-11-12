@@ -27,6 +27,11 @@ OPERATION_TTL_SECONDS = 10 * 60
 
 ERROR_INVALID_REQUEST = "invalid_request"
 ERROR_INVALID_URL = "invalid_url"
+ERROR_INVALID_ORIGIN = "invalid_origin"
+ERROR_CREDENTIAL_REVOKED = "credential_revoked"
+ERROR_INVALID_COOKIE = "invalid_cookie"
+ERROR_COOKIE_PARTITIONED = "cookie_partitioned"
+ERROR_COOKIE_STORAGE = "cookie_storage_failed"
 ERROR_UNAUTHORIZED = "unauthorized"
 ERROR_ORIGIN_DENIED = "origin_denied"
 ERROR_PORT_IN_USE = "port_in_use"
@@ -110,6 +115,7 @@ class ResolveSession:
     choice_map: dict[str, FormatChoice] = field(default_factory=dict)
     choice_views: dict[str, ChoiceView] = field(default_factory=dict)
     error: Optional[BridgeError] = None
+    cookie_file: Optional[str] = None
 
     def complete(
         self,

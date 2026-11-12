@@ -44,6 +44,8 @@ tests/*
 !tests/test_extension_service.py
 !tests/test_http_bridge.py
 !tests/test_app_lifecycle.py
+!tests/test_cookie_credentials.py
+!tests/test_credential_lifecycle.py
 
 # ==============================
 

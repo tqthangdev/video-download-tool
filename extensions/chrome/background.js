@@ -5,9 +5,21 @@ import {
   isHttpUrl,
   validateBridgePort,
 } from "./api.js";
+import {
+  CookieGuardError,
+  createOriginQueue,
+  createPermissionGenerations,
+  readCookiesWithGuard,
+  siteOrigin as guardSiteOrigin,
+} from "./cookie_guard.js";
 
 const MENU_ID = "vdt-download";
+const COOKIE_SITES_KEY = "cookieSites";
+const PENDING_REVOKES_KEY = "pendingCredentialRevokes";
+const LAST_REVOKE_KEY = "lastCredentialRevoke";
 const DEFAULT_BRIDGE_PORT = DEFAULT_PORT;
+const MAX_COOKIES = 200;
+const MAX_COOKIE_BYTES = 32 * 1024;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,256}$/;
 const RESOLVE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const OPERATION_ID_PATTERN =
@@ -28,11 +40,17 @@ const POPUP_TYPES = new Set([
   "CLEAR_TOKEN",
   "OPEN_APP",
   "OPEN_OVERLAY",
+  "REVOKE_CREDENTIALS",
 ]);
 
 const ALL_TYPES = new Set([...CONTENT_TYPES, ...POPUP_TYPES]);
 
 console.log("[VDT] background loaded");
+
+const originQueue = createOriginQueue();
+const permissionGenerations = createPermissionGenerations();
+const revokeInFlight = new Map();
+const REVOKE_DEDUPE_MS = 5000;
 
 const storageAccessReady = (async () => {
   try {
@@ -118,6 +136,130 @@ async function getStoredConfig() {
     token: typeof data.token === "string" ? data.token : "",
     port,
   };
+}
+
+function siteOrigin(value) {
+  try {
+    const url = new URL(String(value));
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return "";
+    }
+    return url.origin;
+  } catch {
+    return "";
+  }
+}
+
+async function getCookieSites() {
+  const data = await chrome.storage.local.get([COOKIE_SITES_KEY]);
+  const sites = Array.isArray(data[COOKIE_SITES_KEY])
+    ? data[COOKIE_SITES_KEY]
+    : [];
+  return sites.filter((site) => typeof site === "string" && site);
+}
+
+async function hasCookiePermission(origin) {
+  if (!origin) {
+    return false;
+  }
+  try {
+    return await chrome.permissions.contains({
+      permissions: ["cookies"],
+      origins: [`${origin}/*`],
+    });
+  } catch {
+    return false;
+  }
+}
+
+async function cookieModeEnabled(url) {
+  const origin = siteOrigin(url);
+  if (!origin) {
+    return false;
+  }
+  return (await getCookieSites()).includes(origin);
+}
+
+function cookieError(error) {
+  if (error instanceof CookieGuardError) {
+    return new VdtApiError(error.code, error.message, 403);
+  }
+  return error;
+}
+
+async function collectCookiesForUrl(url, generation) {
+  const origin = guardSiteOrigin(url);
+  if (!origin) {
+    throw new VdtApiError(
+      "cookie_permission_required",
+      "Cookie access is only available for HTTP/HTTPS websites.",
+    );
+  }
+
+  let cookies;
+  try {
+    cookies = await readCookiesWithGuard({
+      origin,
+      pageUrl: url,
+      generation,
+      currentGeneration: (value) => permissionGenerations.get(value),
+      hasPermission: hasCookiePermission,
+      isEnabled: () => cookieModeEnabled(url),
+      readCookies: () => chrome.cookies.getAll({ url }),
+      stillAllowed: async () => guardSiteOrigin(url) === origin,
+    });
+  } catch (error) {
+    if (error instanceof CookieGuardError) {
+      throw cookieError(error);
+    }
+    throw new VdtApiError("cookie_api_error", "Chrome could not read cookies.");
+  }
+
+  const result = [];
+  let bytes = 0;
+  const now = Date.now() / 1000;
+  for (const cookie of cookies || []) {
+    if (!cookie || !cookie.name || typeof cookie.value !== "string") {
+      continue;
+    }
+    if (cookie.partitionKey) {
+      throw new VdtApiError(
+        "cookie_partitioned",
+        "Partitioned cookies are not supported in this MVP.",
+      );
+    }
+    if (
+      typeof cookie.expirationDate === "number" &&
+      cookie.expirationDate <= now
+    ) {
+      continue;
+    }
+    if (
+      cookie.name.length > 256 ||
+      cookie.value.length > 4096 ||
+      String(cookie.path || "/").length > 1024
+    ) {
+      throw new VdtApiError("cookie_too_large", "A cookie field is too large.");
+    }
+    const item = {
+      domain: String(cookie.domain || ""),
+      hostOnly: Boolean(cookie.hostOnly),
+      httpOnly: Boolean(cookie.httpOnly),
+      name: cookie.name,
+      path: String(cookie.path || "/"),
+      secure: Boolean(cookie.secure),
+      value: cookie.value,
+      ...(typeof cookie.expirationDate === "number"
+        ? { expirationDate: cookie.expirationDate }
+        : {}),
+    };
+    bytes += item.name.length + item.value.length + item.path.length;
+    if (bytes > MAX_COOKIE_BYTES || result.length >= MAX_COOKIES) {
+      throw new VdtApiError("cookie_too_large", "The cookie set is too large.");
+    }
+    result.push(item);
+  }
+  return result;
 }
 
 function makeApi(token, port) {
@@ -226,12 +368,98 @@ async function saveToken(payload) {
   console.log("[VDT] SAVE_TOKEN: saving token");
   await chrome.storage.local.set({ token, bridgePort: port });
   console.log("[VDT] SAVE_TOKEN: saved");
+  void flushPendingRevokes().catch(() => {});
   return {
     bridge: "listening",
     paired: true,
     authenticated: true,
     port,
   };
+}
+
+async function getPendingRevokes() {
+  const data = await chrome.storage.local.get([PENDING_REVOKES_KEY]);
+  return Array.isArray(data[PENDING_REVOKES_KEY])
+    ? data[PENDING_REVOKES_KEY].filter((item) => typeof item === "string")
+    : [];
+}
+
+async function addPendingRevoke(origin) {
+  const origins = await getPendingRevokes();
+  if (!origins.includes(origin)) {
+    await chrome.storage.local.set({
+      [PENDING_REVOKES_KEY]: [...origins, origin],
+    });
+  }
+}
+
+async function removePendingRevoke(origin) {
+  const origins = await getPendingRevokes();
+  await chrome.storage.local.set({
+    [PENDING_REVOKES_KEY]: origins.filter((item) => item !== origin),
+  });
+}
+
+async function setLastRevoke(origin, status) {
+  await chrome.storage.local.set({
+    [LAST_REVOKE_KEY]: { origin, at: Date.now(), ...status },
+  });
+}
+
+async function revokeBackendForOrigin(origin) {
+  const normalized = guardSiteOrigin(origin);
+  if (!normalized || normalized !== origin) {
+    throw new VdtApiError("invalid_origin", "Invalid website origin.");
+  }
+  const recent = revokeInFlight.get(normalized);
+  if (recent && recent.until > Date.now()) {
+    return recent.promise;
+  }
+
+  const operation = originQueue.run(normalized, async () => {
+    const config = await getStoredConfig();
+    requireToken(config);
+    const api = makeApi(config.token, config.port);
+    const result = await api.revokeCredentials(normalized);
+    await removePendingRevoke(normalized);
+    await setLastRevoke(normalized, {
+      ok: true,
+      revoked_resolves: Number(result.revoked_resolves || 0),
+      revoked_jobs: Number(result.revoked_jobs || 0),
+      running_jobs: Number(result.running_jobs || 0),
+    });
+    return result;
+  })
+    .catch(async (error) => {
+      await setLastRevoke(normalized, {
+        ok: false,
+        error: publicError(error).error,
+      });
+      throw error;
+    });
+
+  revokeInFlight.set(normalized, {
+    promise: operation,
+    until: Date.now() + REVOKE_DEDUPE_MS,
+  });
+  setTimeout(() => {
+    const entry = revokeInFlight.get(normalized);
+    if (entry && entry.promise === operation) {
+      revokeInFlight.delete(normalized);
+    }
+  }, REVOKE_DEDUPE_MS);
+  return operation;
+}
+
+async function flushPendingRevokes() {
+  const origins = await getPendingRevokes();
+  for (const origin of origins) {
+    try {
+      await revokeBackendForOrigin(origin);
+    } catch {
+      // Keep the origin queued until the Bridge is reachable again.
+    }
+  }
 }
 
 async function handleContentMessage(type, payload, sender) {
@@ -247,7 +475,35 @@ async function handleContentMessage(type, payload, sender) {
     if (data.referer !== undefined && data.referer !== null && !isHttpUrl(data.referer)) {
       throw new VdtApiError("invalid_url", "Referer must be an HTTP/HTTPS URL.");
     }
-    return api.resolve(data.url, data.referer || undefined);
+    const pageUrl =
+      isHttpUrl(sender.tab && sender.tab.url)
+        ? sender.tab.url
+        : isHttpUrl(data.referer)
+          ? data.referer
+          : "";
+    const origin = pageUrl ? guardSiteOrigin(pageUrl) : "";
+    if (!origin) {
+      const result = await api.resolve(data.url, data.referer || undefined, []);
+      return { ...result, cookie_mode: false, cookie_count: 0 };
+    }
+
+    return originQueue.run(origin, async () => {
+      const cookieMode = await cookieModeEnabled(pageUrl);
+      const generation = permissionGenerations.get(origin);
+      const cookies = cookieMode
+        ? await collectCookiesForUrl(pageUrl, generation)
+        : [];
+      const result = await api.resolve(
+        data.url,
+        data.referer || undefined,
+        cookies,
+      );
+      return {
+        ...result,
+        cookie_mode: cookieMode,
+        cookie_count: cookies.length,
+      };
+    });
   }
 
   if (type === "GET_RESOLVE" || type === "CANCEL_RESOLVE") {
@@ -389,6 +645,12 @@ async function handlePopupMessage(type, payload) {
   if (type === "GET_SETTINGS") {
     return api.getSettings();
   }
+  if (type === "REVOKE_CREDENTIALS") {
+    if (typeof data.origin !== "string" || !data.origin) {
+      throw new VdtApiError("invalid_origin", "Website origin is required.");
+    }
+    return revokeBackendForOrigin(data.origin);
+  }
   if (type === "UPDATE_SETTINGS") {
     if (typeof data.download_path !== "string" || !data.download_path.trim()) {
       throw new VdtApiError("invalid_request", "download_path is required.");
@@ -440,6 +702,60 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return true;
 });
 
+chrome.permissions.onAdded.addListener((added) => {
+  for (const pattern of (added && added.origins) || []) {
+    const origin = guardSiteOrigin(String(pattern).replace(/\/\*$/, ""));
+    if (origin) {
+      permissionGenerations.bump(origin);
+      revokeInFlight.delete(origin);
+    }
+  }
+});
+
+chrome.permissions.onRemoved.addListener(async (removed) => {
+  const origins = Array.isArray(removed && removed.origins)
+    ? removed.origins
+    : [];
+  const affected = [];
+  for (const pattern of origins) {
+    const origin = guardSiteOrigin(String(pattern).replace(/\/\*$/, ""));
+    if (origin) {
+      permissionGenerations.bump(origin);
+      affected.push(origin);
+    }
+  }
+
+  const sites = await getCookieSites();
+  if (
+    !affected.length &&
+    Array.isArray(removed && removed.permissions) &&
+    removed.permissions.includes("cookies")
+  ) {
+    for (const site of sites) {
+      permissionGenerations.bump(site);
+      affected.push(site);
+    }
+  }
+  if (!affected.length) {
+    return;
+  }
+
+  const remaining = sites.filter(
+    (site) =>
+      !affected.includes(site) &&
+      !origins.includes(`${site}/*`) &&
+      !origins.includes(site),
+  );
+  if (remaining.length !== sites.length) {
+    await chrome.storage.local.set({ [COOKIE_SITES_KEY]: remaining });
+  }
+
+  for (const origin of affected) {
+    await addPendingRevoke(origin);
+    void revokeBackendForOrigin(origin).catch(() => {});
+  }
+});
+
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create(
@@ -471,3 +787,5 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     await markTabError(tab.id);
   }
 });
+
+void flushPendingRevokes().catch(() => {});

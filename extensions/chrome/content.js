@@ -382,6 +382,14 @@
       shutting_down: "Video Download Tool is shutting down. Try again shortly.",
       timeout: "The request timed out. Try again.",
       storage_unavailable: "The extension cannot securely access its storage.",
+      cookie_permission_required:
+        "Grant cookie permission for this website from the extension popup.",
+      cookie_partitioned:
+        "Partitioned cookies are not supported. Try a non-partitioned Chrome session.",
+      cookie_api_error: "Chrome could not read cookies for this website.",
+      cookie_too_large: "The website cookie set is too large.",
+      cookie_storage_failed: "VDT could not create a secure cookie file.",
+      invalid_cookie: "The website cookies were rejected.",
       restricted_page: "This page does not allow extension scripting.",
     };
     return messages[code] || "The request could not be completed. Try again.";
@@ -624,6 +632,12 @@
     if (data.resolve_id) {
       current.resolveId = data.resolve_id;
     }
+    if (typeof data.cookie_mode === "boolean") {
+      current.cookieMode = data.cookie_mode;
+      current.cookieCount = Number.isInteger(data.cookie_count)
+        ? data.cookie_count
+        : 0;
+    }
 
     if (data.status === "pending" || data.status === "processing") {
       renderLoading(
@@ -767,6 +781,16 @@
       return;
     }
 
+    if (current.cookieMode) {
+      const cookieHint = document.createElement("p");
+      cookieHint.className = "vdt-text";
+      cookieHint.textContent =
+        current.cookieCount > 0
+          ? "Using this website's Chrome login session."
+          : "Cookie mode is enabled, but Chrome returned no matching cookies.";
+      view.body.appendChild(cookieHint);
+    }
+
     const hint = document.createElement("p");
     hint.className = "vdt-text";
     hint.textContent = "Choose a format. The download is added to the VDT queue.";
@@ -897,6 +921,8 @@
       sessionId: "",
       formats: [],
       data: null,
+      cookieMode: false,
+      cookieCount: 0,
       startedAt: Date.now(),
     };
     setSubtitle("Opening");

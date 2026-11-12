@@ -63,6 +63,10 @@ class ApplicationRuntime(QObject):
         self._start_tray()
         if self.single_instance is not None:
             self.single_instance.messageReceived.connect(self.handle_instance_message)
+        start_credentials = getattr(self.engine, "start_credential_maintenance", None)
+        schedule = getattr(self.loop, "call_soon", None)
+        if callable(start_credentials) and callable(schedule):
+            schedule(start_credentials)
 
     def handle_instance_message(self, payload: dict) -> None:
         action = payload.get("action")
@@ -106,8 +110,14 @@ class ApplicationRuntime(QObject):
             get_app_version=read_current_version,
             queue_callback=self.window.on_external_job,
             executor=self.executor,
+            credential_store=getattr(self.engine, "credentials", None),
         )
         self.window.extension_service = self.service
+        set_references = getattr(
+            self.engine, "set_credential_references_provider", None
+        )
+        if callable(set_references):
+            set_references(self.service.active_credential_paths)
 
         try:
             self.bridge = BridgeServer(
@@ -171,6 +181,11 @@ class ApplicationRuntime(QObject):
             await self._stop_bridge_off_loop(bridge)
         if service is not None:
             await service.shutdown()
+        clear_references = getattr(
+            self.engine, "set_credential_references_provider", None
+        )
+        if callable(clear_references):
+            clear_references(None)
         self.update_status("disabled")
 
     async def _stop_bridge_off_loop(self, bridge: BridgeServer) -> None:
@@ -247,6 +262,9 @@ class ApplicationRuntime(QObject):
             return
         self._stopped = True
         self.stop_accepting()
+        stop_credentials = getattr(self.engine, "stop_credential_maintenance", None)
+        if callable(stop_credentials):
+            stop_credentials()
         if self.tray is not None:
             try:
                 self.tray.stop()

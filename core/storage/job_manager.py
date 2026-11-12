@@ -103,6 +103,22 @@ class Job:
         return f"{group} {label}".strip()
 
     @property
+    def cookie_file(self) -> str | None:
+        """Short-lived credential file attached at enqueue; never cookie data."""
+        value = str((self.selected_format or {}).get("cookie_file") or "").strip()
+        return value or None
+
+    @property
+    def cookie_expires_at(self) -> float | None:
+        """Persisted ownership deadline; never reset by pause/restart."""
+        value = (self.selected_format or {}).get("cookie_expires_at")
+        try:
+            deadline = float(value)
+        except (TypeError, ValueError):
+            return None
+        return deadline if deadline > 0 else None
+
+    @property
     def output_ext(self) -> str:
         return (self.selected_format or {}).get("output_ext") or ""
 

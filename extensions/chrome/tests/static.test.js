@@ -29,16 +29,18 @@ test("manifest is MV3 and declares the MVP permission set", () => {
   assert.equal(manifest.action.default_popup, "popup/popup.html");
   assert.equal(manifest.content_scripts, undefined);
   assert.equal(manifest.web_accessible_resources, undefined);
-  assert.equal(manifest.optional_host_permissions, undefined);
+  assert.deepEqual(manifest.optional_permissions, ["cookies"]);
+  assert.deepEqual(manifest.optional_host_permissions, ["http://*/*", "https://*/*"]);
 });
 
-test("manifest has no forbidden APIs or broad host access", () => {
-  const raw = JSON.stringify(manifest);
-  assert.equal(raw.includes("all_urls"), false);
-  assert.equal(raw.includes("cookies"), false);
-  assert.equal(raw.includes("webRequest"), false);
-  assert.equal(raw.includes("nativeMessaging"), false);
-  assert.equal(raw.includes("tabs"), false);
+test("manifest keeps cookies/host access optional and forbids broad APIs", () => {
+  assert.equal(manifest.permissions.includes("cookies"), false);
+  assert.equal(manifest.permissions.includes("tabs"), false);
+  assert.equal(manifest.permissions.includes("webRequest"), false);
+  assert.equal(manifest.permissions.includes("nativeMessaging"), false);
+  assert.equal(manifest.permissions.includes("debugger"), false);
+  assert.deepEqual(manifest.optional_permissions, ["cookies"]);
+  assert.equal(JSON.stringify(manifest).includes("all_urls"), false);
 });
 
 test("manifest key is stable and produces the documented extension ID", () => {
@@ -70,9 +72,20 @@ test("content script is gesture-injected and has no privileged access", () => {
   assert.doesNotMatch(content, /MutationObserver/);
   assert.doesNotMatch(content, /\bfetch\s*\(/);
   assert.doesNotMatch(content, /chrome\.storage/);
+  assert.doesNotMatch(content, /chrome\.cookies/);
+  assert.doesNotMatch(content, /document\.cookie/);
   assert.doesNotMatch(content, /X-VDT-Token/);
   assert.doesNotMatch(content, /source_url/);
   assert.doesNotMatch(content, /format_id/);
+});
+
+test("popup manages optional cookie permissions without reading cookie values", () => {
+  const popup = readFileSync(join(root, "popup", "popup.js"), "utf8");
+  assert.match(popup, /chrome\.permissions\.request/);
+  assert.match(popup, /chrome\.permissions\.remove/);
+  assert.match(popup, /cookieSites/);
+  assert.match(popup, /REVOKE_CREDENTIALS/);
+  assert.doesNotMatch(popup, /chrome\.cookies/);
 });
 
 test("background uses trusted storage and no service-worker polling", () => {
@@ -80,9 +93,21 @@ test("background uses trusted storage and no service-worker polling", () => {
   assert.match(background, /TRUSTED_CONTEXTS/);
   assert.match(background, /setAccessLevel/);
   assert.match(background, /contextMenus/);
+  assert.match(background, /chrome\.cookies\.getAll/);
+  assert.match(background, /chrome\.permissions/);
+  assert.match(background, /readCookiesWithGuard/);
   assert.match(background, /videodownloadtool:\/\/open/);
   assert.doesNotMatch(background, /setInterval\s*\(/);
   assert.doesNotMatch(background, /innerHTML/);
+});
+
+test("cookie guard is pure and cannot read cookies itself", () => {
+  const guard = readFileSync(join(root, "cookie_guard.js"), "utf8");
+  assert.match(guard, /createPermissionGenerations/);
+  assert.match(guard, /createOriginQueue/);
+  assert.doesNotMatch(guard, /chrome\.cookies/);
+  assert.doesNotMatch(guard, /document\.cookie/);
+  assert.doesNotMatch(guard, /chrome\.storage/);
 });
 
 test("private key material is not present in the extension tree", () => {

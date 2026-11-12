@@ -66,6 +66,15 @@ class FakeDB:
     def update_save_path(self, job_id, path):
         pass
 
+    async def aupdate_status(self, job_id, status):
+        pass
+
+    async def aupdate_output(self, job_id, output_file):
+        pass
+
+    async def aupdate_error(self, job_id, error):
+        pass
+
     def all_jobs(self):
         return list(self.rows.values())
 
@@ -244,6 +253,64 @@ def test_enqueue_at_worker_exit_is_picked_up_after_restart():
 
         assert processed == [job.key]
         assert engine.state == STATE_IDLE
+
+    asyncio.run(scenario())
+
+
+def test_late_job_uses_idle_worker_without_waiting_for_active_job(tmp_path):
+    _app()
+
+    async def scenario():
+        engine = _engine()
+        engine.max_workers = 2
+        engine.db = FakeDB()
+        engine.credentials = type(
+            "FakeCredentials",
+            (),
+            {"delete": lambda self, path: None},
+        )()
+        engine._revoked_job_keys = set()
+
+        first_started = threading.Event()
+        release = threading.Event()
+        started = []
+
+        def fake_download(job):
+            started.append(job.key)
+            if len(started) == 1:
+                first_started.set()
+            release.wait(2)
+            return DownloadResult(
+                True,
+                output_file=str(tmp_path / f"{job.format_key}.mp4"),
+            )
+
+        engine._download_sync = fake_download
+        first = _job("https://example.test/late", "v")
+        second = _job("https://example.test/late", "a")
+        first.save_path = tmp_path
+        second.save_path = tmp_path
+
+        assert await engine.add_job(first, auto_start=True) == "queued"
+        await asyncio.wait_for(
+            asyncio.to_thread(first_started.wait, 1),
+            timeout=2,
+        )
+        assert len(started) == 1
+
+        assert await engine.add_job(second, auto_start=True) == "queued"
+        for _ in range(100):
+            if len(started) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        assert len(started) == 2
+
+        release.set()
+        for _ in range(100):
+            if engine.is_idle:
+                break
+            await asyncio.sleep(0.01)
+        assert engine.is_idle
 
     asyncio.run(scenario())
 

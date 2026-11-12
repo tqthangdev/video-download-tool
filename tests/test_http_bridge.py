@@ -51,6 +51,7 @@ class FakeService:
             started=True,
             job_key="url#v",
         )
+        self.last_cookies = None
 
     async def _before(self, name):
         if self.expected_loop is not None:
@@ -61,8 +62,9 @@ class FakeService:
             raise self.error
         self.calls.append(name)
 
-    async def start_resolve(self, url, referer=None):
+    async def start_resolve(self, url, referer=None, cookies=None):
         await self._before("start_resolve")
+        self.last_cookies = cookies
         return {"resolve_id": "resolve-1", "status": "pending", "poll_after_ms": 1000}
 
     async def get_resolve(self, resolve_id):
@@ -91,6 +93,15 @@ class FakeService:
     async def update_settings(self, download_path):
         await self._before("update_settings")
         return {"download_path": download_path, "version": "1.6.1", "api_version": 1}
+
+    async def revoke_site_credentials(self, origin):
+        await self._before("revoke_site_credentials")
+        self.last_origin = origin
+        return {
+            "revoked_resolves": 1,
+            "revoked_jobs": 2,
+            "running_jobs": 1,
+        }
 
     async def shutdown(self):
         return None
@@ -364,6 +375,23 @@ def test_options_and_host_validation(loop_runner):
         bridge.stop()
 
 
+def test_resolve_forwards_cookie_payload(loop_runner):
+    service = FakeService()
+    bridge = make_bridge(loop_runner.loop, service)
+    try:
+        cookies = [{"domain": "example.test", "name": "sid", "value": "x"}]
+        status, _, _ = call(
+            bridge,
+            "POST",
+            "/api/v1/resolve",
+            body={"url": "https://example.test/video", "cookies": cookies},
+        )
+        assert status == 202
+        assert service.last_cookies == cookies
+    finally:
+        bridge.stop()
+
+
 def test_resolve_poll_cancel_and_202(loop_runner):
     service = FakeService()
     bridge = make_bridge(loop_runner.loop, service)
@@ -387,6 +415,41 @@ def test_resolve_poll_cancel_and_202(loop_runner):
         status, _, raw = call(bridge, "DELETE", "/api/v1/resolve/resolve-1")
         assert status == 200
         assert json_data(raw)["data"]["status"] == "cancelled"
+    finally:
+        bridge.stop()
+
+
+def test_credentials_revoke_returns_counts_without_credentials(loop_runner):
+    service = FakeService()
+    bridge = make_bridge(loop_runner.loop, service)
+    try:
+        status, _, raw = call(
+            bridge,
+            "POST",
+            "/api/v1/credentials/revoke",
+            body={"origin": "https://example.test"},
+        )
+        assert status == 200
+        data = json_data(raw)["data"]
+        assert data == {
+            "revoked_resolves": 1,
+            "revoked_jobs": 2,
+            "running_jobs": 1,
+        }
+        assert "cookie" not in raw.decode("utf-8").lower()
+        assert "value" not in data
+        assert service.last_origin == "https://example.test"
+
+        status, _, _ = call(
+            bridge,
+            "POST",
+            "/api/v1/credentials/revoke",
+            body={
+                "origin": "https://example.test",
+                "cookies": [{"name": "sid", "value": "not-accepted"}],
+            },
+        )
+        assert status == 400
     finally:
         bridge.stop()
 

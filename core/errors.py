@@ -11,6 +11,7 @@ from __future__ import annotations
 UNSUPPORTED = "unsupported"
 PRIVATE = "private"
 LOGIN_REQUIRED = "login_required"
+CREDENTIAL_EXPIRED = "credential_expired"
 GEO = "geo"
 UNAVAILABLE = "unavailable"
 FORMAT_UNAVAILABLE = "format_unavailable"
@@ -30,6 +31,7 @@ _MESSAGES = {
     UNSUPPORTED: "This URL is not supported by yt-dlp.",
     PRIVATE: "This video is private.",
     LOGIN_REQUIRED: "Login (or cookies) is required to access this video.",
+    CREDENTIAL_EXPIRED: "The browser login credential has expired. Re-grant access and try again.",
     GEO: "This video is not available in your region.",
     UNAVAILABLE: "This video is unavailable.",
     FORMAT_UNAVAILABLE: "The selected format is no longer available.",

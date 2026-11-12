@@ -227,6 +227,43 @@ input:focus-visible {
   outline-offset: 1px;
 }
 
+.cookie-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 8px 0 4px;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.cookie-row input {
+  width: auto;
+  margin: 2px 0 0;
+}
+
+.cookie-sites {
+  display: grid;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.cookie-site-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 7px;
+  border: 1px solid #343941;
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.cookie-site-row button {
+  padding: 3px 6px;
+  font-size: 10px;
+}
+
 #page-message {
   margin-bottom: 0;
 }

@@ -15,7 +15,14 @@ const els = {
   openApp: $("open-app"),
   downloadPage: $("download-page"),
   pageMessage: $("page-message"),
+  cookieSite: $("cookie-site"),
+  cookieMode: $("cookie-mode"),
+  cookieStatus: $("cookie-status"),
+  revokeCookie: $("revoke-cookie"),
+  cookieSites: $("cookie-sites"),
 };
+
+let currentCookieSite = "";
 
 function send(type, payload = {}) {
   return new Promise((resolve) => {
@@ -64,6 +71,185 @@ function setBusy(value) {
 function setPageMessage(text, isError = false) {
   els.pageMessage.textContent = text;
   els.pageMessage.style.color = isError ? "var(--danger)" : "var(--muted)";
+}
+
+function siteOrigin(value) {
+  try {
+    const url = new URL(String(value));
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return "";
+    }
+    return url.origin;
+  } catch {
+    return "";
+  }
+}
+
+async function getActiveSite() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return {
+    tab,
+    origin: tab ? siteOrigin(tab.url) : "",
+  };
+}
+
+async function getCookieSites() {
+  const data = await chrome.storage.local.get(["cookieSites"]);
+  return Array.isArray(data.cookieSites)
+    ? data.cookieSites.filter((site) => typeof site === "string" && site)
+    : [];
+}
+
+async function setCookieSites(sites) {
+  await chrome.storage.local.set({
+    cookieSites: [...new Set(sites.filter(Boolean))],
+  });
+}
+
+async function hasCookiePermission(origin) {
+  if (!origin) {
+    return false;
+  }
+  return chrome.permissions.contains({
+    permissions: ["cookies"],
+    origins: [`${origin}/*`],
+  });
+}
+
+async function renderCookieSiteList() {
+  els.cookieSites.replaceChildren();
+  let granted = [];
+  try {
+    const all = await chrome.permissions.getAll();
+    granted = (all.origins || [])
+      .filter((origin) => /^https?:\/\//.test(origin))
+      .map((origin) => origin.replace(/\/\*$/, ""))
+      .filter((origin) => !origin.includes("127.0.0.1") && !origin.includes("localhost"));
+  } catch {
+    granted = [];
+  }
+  if (!granted.length) {
+    const empty = document.createElement("div");
+    empty.className = "hint";
+    empty.textContent = "No website cookie permissions granted.";
+    els.cookieSites.appendChild(empty);
+    return;
+  }
+  for (const origin of granted) {
+    const row = document.createElement("div");
+    row.className = "cookie-site-row";
+    const label = document.createElement("span");
+    label.textContent = origin;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary";
+    button.textContent = "Revoke";
+    button.addEventListener("click", () => {
+      void revokeCookieOrigin(origin);
+    });
+    row.append(label, button);
+    els.cookieSites.appendChild(row);
+  }
+}
+
+async function loadCookieState() {
+  const { origin } = await getActiveSite();
+  currentCookieSite = origin;
+  const sites = await getCookieSites();
+  const permission = origin ? await hasCookiePermission(origin) : false;
+
+  if (origin && sites.includes(origin) && !permission) {
+    await setCookieSites(sites.filter((site) => site !== origin));
+  }
+  const enabled = Boolean(origin && permission && sites.includes(origin));
+
+  els.cookieSite.textContent = origin
+    ? `Website: ${origin}`
+    : "Open an HTTP/HTTPS page to manage site access.";
+  els.cookieMode.disabled = !origin;
+  els.cookieMode.checked = enabled;
+  els.revokeCookie.disabled = !permission;
+  const stored = await chrome.storage.local.get(["lastCredentialRevoke"]);
+  const lastRevoke = stored.lastCredentialRevoke;
+  const sameRevoke =
+    lastRevoke && typeof lastRevoke === "object" && lastRevoke.origin === origin;
+  els.cookieStatus.textContent = !origin
+    ? "Website cookies are not available on this page."
+    : !permission && sameRevoke && lastRevoke.ok === false
+      ? "Chrome permission revoked. VDT cleanup is pending until the Bridge is reachable."
+      : !permission && sameRevoke && lastRevoke.ok === true
+        ? Number(lastRevoke.running_jobs || 0) > 0
+          ? `Chrome permission revoked. Removed ${Number(lastRevoke.revoked_resolves || 0) + Number(lastRevoke.revoked_jobs || 0)} VDT snapshot(s); ${Number(lastRevoke.running_jobs || 0)} running job(s) keep their snapshot until they finish.`
+          : `Chrome permission revoked. Removed ${Number(lastRevoke.revoked_resolves || 0) + Number(lastRevoke.revoked_jobs || 0)} VDT snapshot(s).`
+        : !permission
+          ? "Cookie permission is not granted."
+          : enabled
+            ? "Using this website's Chrome login session."
+            : "Permission granted; cookie mode is off.";
+  await renderCookieSiteList();
+}
+
+async function revokeCookieOrigin(origin) {
+  const pattern = `${origin}/*`;
+  const removed = await chrome.permissions.remove({ origins: [pattern] });
+  if (!removed) {
+    setPageMessage("Could not revoke the website permission.", true);
+    return;
+  }
+  const sites = await getCookieSites();
+  await setCookieSites(sites.filter((site) => site !== origin));
+  const cleanup = await send("REVOKE_CREDENTIALS", { origin });
+  await loadCookieState();
+  if (!cleanup.ok) {
+    setPageMessage(
+      "Chrome permission revoked. VDT cleanup is pending until the Bridge is reachable.",
+      true,
+    );
+    return;
+  }
+  const revoked =
+    Number(cleanup.data.revoked_resolves || 0) +
+    Number(cleanup.data.revoked_jobs || 0);
+  const running = Number(cleanup.data.running_jobs || 0);
+  setPageMessage(
+    running
+      ? `Chrome permission revoked. Removed ${revoked} VDT snapshot(s); ${running} running job(s) keep their snapshot until they finish.`
+      : `Chrome permission revoked. Removed ${revoked} VDT snapshot(s).`,
+  );
+}
+
+async function onCookieModeChanged() {
+  const origin = currentCookieSite;
+  if (!origin) {
+    els.cookieMode.checked = false;
+    return;
+  }
+  if (els.cookieMode.checked) {
+    let granted = false;
+    try {
+      // Keep this call before any await: Chrome requires the user gesture.
+      granted = await chrome.permissions.request({
+        permissions: ["cookies"],
+        origins: [`${origin}/*`],
+      });
+    } catch {
+      granted = false;
+    }
+    if (!granted) {
+      els.cookieMode.checked = false;
+      setPageMessage("Cookie permission was not granted.", true);
+      await loadCookieState();
+      return;
+    }
+    const sites = await getCookieSites();
+    await setCookieSites([...sites, origin]);
+    setPageMessage("Website cookie permission granted.");
+  } else {
+    const sites = await getCookieSites();
+    await setCookieSites(sites.filter((site) => site !== origin));
+    setPageMessage("Cookie mode disabled. Permission remains until revoked.");
+  }
+  await loadCookieState();
 }
 
 function setBadge(text, kind) {
@@ -143,6 +329,7 @@ async function refresh() {
     }
   } finally {
     setBusy(false);
+    await loadCookieState();
   }
 }
 
@@ -262,5 +449,20 @@ els.forget.addEventListener("click", forget);
 els.savePath.addEventListener("click", savePath);
 els.openApp.addEventListener("click", openApp);
 els.downloadPage.addEventListener("click", downloadPage);
+els.cookieMode.addEventListener("change", () => {
+  void onCookieModeChanged();
+});
+els.revokeCookie.addEventListener("click", () => {
+  if (currentCookieSite) {
+    void revokeCookieOrigin(currentCookieSite);
+  }
+});
+
+chrome.permissions.onAdded.addListener(() => {
+  void loadCookieState();
+});
+chrome.permissions.onRemoved.addListener(() => {
+  void loadCookieState();
+});
 
 refresh();

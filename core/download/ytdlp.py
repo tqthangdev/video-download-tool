@@ -34,22 +34,26 @@ from core.download.segmented import (
 from core.errors import (
     BLOCKED,
     CANCELLED,
+    CREDENTIAL_EXPIRED,
     EXTRACTOR,
     GEO,
     HTTP,
+    LOGIN_REQUIRED,
     NETWORK,
-    OUTPUT_MISSING,
     UNSUPPORTED,
     ApplicationError,
     app_error,
+    is_format_unavailable,
     translate_ytdlp_error,
 )
+from core.ipc.credentials import CredentialStore, validate_credential_path
 from core.logger import logger
 from core.utils import (
     build_output_template,
     clean_title,
     expected_output_path,
     get_resource_path,
+    get_user_data_dir,
     job_temp_dir,
     resolve_output_file,
 )
@@ -234,8 +238,10 @@ class YtdlpClient:
         config: dict,
         proxy_url: str | None = None,
         tor=None,
+        credential_store: CredentialStore | None = None,
     ):
         self.config = config
+        self._credentials = credential_store
         # Local fallback proxy (core.network); used only when no explicit
         # proxy is configured.
         self._fallback_proxy_url = proxy_url or None
@@ -300,22 +306,48 @@ class YtdlpClient:
             raise ValueError("Invalid referer: only HTTP/HTTPS URLs are allowed")
         return value
 
+    def _validate_cookie_file(self, path: str | None) -> Path | None:
+        if not path:
+            return None
+        if self._credentials is not None:
+            return self._credentials.validate_path(path)
+        return validate_credential_path(
+            path,
+            get_user_data_dir() / "credentials",
+        )
+
     @contextmanager
-    def _request_scope(self, referer: str | None = None):
-        """Per-extraction referer, isolated by the worker's thread-local."""
+    def _request_scope(
+        self,
+        referer: str | None = None,
+        cookie_file: str | None = None,
+    ):
+        """Per-extraction headers/credential, isolated by the worker thread."""
         referer = self._validate_referer(referer)
-        previous = getattr(self._local, "referer", None)
+        previous_referer = getattr(self._local, "referer", None)
+        previous_cookie = getattr(self._local, "cookie_file", None)
         if referer:
             self._local.referer = referer
         else:
             self._local.__dict__.pop("referer", None)
+        if cookie_file:
+            valid_cookie = self._validate_cookie_file(str(cookie_file))
+            if valid_cookie is None:
+                raise app_error(CREDENTIAL_EXPIRED)
+            self._local.cookie_file = str(valid_cookie)
+        else:
+            self._local.__dict__.pop("cookie_file", None)
         try:
             yield
         finally:
-            if previous is None:
+            if previous_referer is None:
                 self._local.__dict__.pop("referer", None)
             else:
-                self._local.referer = previous
+                self._local.referer = previous_referer
+            if previous_cookie is None:
+                self._local.__dict__.pop("cookie_file", None)
+            else:
+                self._local.cookie_file = previous_cookie
 
     def _current_referer(self, fallback: str | None = None) -> str | None:
         return getattr(self._local, "referer", None) or fallback
@@ -486,7 +518,14 @@ class YtdlpClient:
         if deno:
             opts["js_runtimes"] = {"deno": {"path": os.path.dirname(deno)}}
 
-        opts.update(self._cookies_opts())
+        per_job_cookie = getattr(self._local, "cookie_file", None)
+        if per_job_cookie:
+            valid_cookie = self._validate_cookie_file(per_job_cookie)
+            if valid_cookie is None:
+                raise app_error(CREDENTIAL_EXPIRED)
+            opts["cookiefile"] = str(valid_cookie)
+        else:
+            opts.update(self._cookies_opts())
         if extra:
             opts.update(extra)
         return opts
@@ -495,9 +534,14 @@ class YtdlpClient:
     # EXTRACTION
     # ------------------------------------------------------------------
 
-    def extract(self, url: str, referer: str | None = None) -> VideoInfo:
-        """Extract metadata + formats with an optional per-request referer."""
-        with self._request_scope(referer):
+    def extract(
+        self,
+        url: str,
+        referer: str | None = None,
+        cookie_file: str | None = None,
+    ) -> VideoInfo:
+        """Extract metadata + formats with per-request referer/credential."""
+        with self._request_scope(referer, cookie_file):
             return self._extract_with_context(url)
 
     def _extract_with_context(self, url: str) -> VideoInfo:
@@ -1332,13 +1376,25 @@ class YtdlpClient:
         if job_referer and not manifest_headers:
             manifest_headers = {"Referer": job_referer}
 
+        raw_cookie_file = getattr(job, "cookie_file", None)
+        job_cookie_file = None
+        if raw_cookie_file:
+            valid_cookie = self._validate_cookie_file(raw_cookie_file)
+            if valid_cookie is None:
+                return DownloadResult(False, error=app_error(CREDENTIAL_EXPIRED))
+            job_cookie_file = str(valid_cookie)
+
         temp_dir = job_temp_dir(job.save_path, job.session_id, job.id)
         temp_dir.mkdir(parents=True, exist_ok=True)
         connections = self._segmented_connections()
 
         # A direct MP4/WebM with byte ranges is fetched by several connections
         # instead of yt-dlp's single stream. Anything else stays with yt-dlp.
-        if self._can_segment(fmt, target_url, output_ext, connections):
+        # A credential-bound job always uses yt-dlp so the cookie jar is applied
+        # to every request instead of bypassing it with the segmented fetcher.
+        if not job_cookie_file and self._can_segment(
+            fmt, target_url, output_ext, connections
+        ):
             dest = expected_output_path(temp_dir, job.title, output_ext)
             headers = {"User-Agent": _BROWSER_UA, **(manifest_headers or {})}
             try:
@@ -1375,6 +1431,11 @@ class YtdlpClient:
             "paths": {"home": str(temp_dir)},
             "progress_hooks": [progress_hook],
         })
+        if job_cookie_file:
+            valid_cookie = self._validate_cookie_file(job_cookie_file)
+            if valid_cookie is None:
+                return DownloadResult(False, error=app_error(CREDENTIAL_EXPIRED))
+            opts["cookiefile"] = str(valid_cookie)
         # HLS/DASH fragments benefit from concurrency; direct downloads ignore it.
         opts["concurrent_fragments"] = max(1, connections)
         if manifest_headers:

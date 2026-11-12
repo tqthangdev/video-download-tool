@@ -23,9 +23,19 @@ from core.engine import (
     ADD_SHUTTING_DOWN,
     STATE_STOPPING,
 )
+from core.ipc.credentials import (
+    JOB_CREDENTIAL_TTL_SECONDS,
+    CredentialStore,
+    normalize_origin,
+    origin_for_url,
+    validate_cookie_payload,
+)
 from core.ipc.models import (
     ERROR_CHOICE_NOT_FOUND,
+    ERROR_COOKIE_STORAGE,
+    ERROR_CREDENTIAL_REVOKED,
     ERROR_ENGINE_STOPPING,
+    ERROR_INVALID_ORIGIN,
     ERROR_INVALID_URL,
     ERROR_PATH_INVALID,
     ERROR_RESOLVE_EXPIRED,
@@ -77,6 +87,7 @@ class ExtensionService:
         executor=None,
         resolve_store: Optional[ResolveStore] = None,
         operation_store: Optional[OperationStore] = None,
+        credential_store: Optional[CredentialStore] = None,
         resolve_timeout: float = DEFAULT_RESOLVE_TIMEOUT,
         max_concurrent_resolves: int = MAX_CONCURRENT_RESOLVES,
         max_pending_resolves: int = MAX_PENDING_RESOLVES,
@@ -90,13 +101,21 @@ class ExtensionService:
         self._ffmpeg_source = ffmpeg_available
         self._queue_callback = queue_callback
         self._executor = executor
-        self._resolve_store = resolve_store or ResolveStore()
-        self._operation_store = operation_store or OperationStore()
+        self._resolve_store = (
+            resolve_store if resolve_store is not None else ResolveStore()
+        )
+        self._operation_store = (
+            operation_store if operation_store is not None else OperationStore()
+        )
+        self._credentials = (
+            credential_store if credential_store is not None else CredentialStore()
+        )
         self._resolve_timeout = max(0.001, float(resolve_timeout))
         self._semaphore = asyncio.Semaphore(max(1, int(max_concurrent_resolves)))
         self._max_pending = max(1, int(max_pending_resolves))
         self._tasks: dict[str, asyncio.Task] = {}
         self._choice_index: dict[str, ResolveSession] = {}
+        self._cookie_timers: dict[str, asyncio.TimerHandle] = {}
         self._enqueue_lock = asyncio.Lock()
         self._shutting_down = False
 
@@ -108,12 +127,21 @@ class ExtensionService:
     # RESOLVE
     # ------------------------------------------------------------------
 
-    async def start_resolve(self, url: str, referer: str | None = None) -> dict:
+    async def start_resolve(
+        self,
+        url: str,
+        referer: str | None = None,
+        cookies=None,
+    ) -> dict:
         """Create a resolve task and return immediately with a pending view."""
         if self._shutting_down:
             raise BridgeError(ERROR_SHUTTING_DOWN, "Service is shutting down", 503)
         url = self._validate_url(url)
         referer = self._validate_referer(referer)
+
+        for existing in self._resolve_store.sessions():
+            if existing.is_expired():
+                self._cleanup_cookie(existing)
         self._resolve_store.cleanup()
 
         active = sum(
@@ -128,11 +156,29 @@ class ExtensionService:
                 429,
             )
 
-        session = self._resolve_store.create(
-            self._engine.session_id,
-            url,
-            referer,
-        )
+        cookie_file = None
+        if cookies:
+            normalized_cookies = validate_cookie_payload(cookies, url, referer)
+            if normalized_cookies:
+                path = self._credentials.create(normalized_cookies)
+                if path is None:
+                    raise BridgeError(
+                        ERROR_COOKIE_STORAGE,
+                        "Could not create the cookie credential file",
+                        503,
+                    )
+                cookie_file = str(path)
+
+        try:
+            session = self._resolve_store.create(
+                self._engine.session_id,
+                url,
+                referer,
+            )
+        except Exception:
+            self._credentials.delete(cookie_file)
+            raise
+        session.cookie_file = cookie_file
         deadline = time.monotonic() + self._resolve_timeout
         task = asyncio.create_task(self._run_resolve(session, deadline))
         self._tasks[session.resolve_id] = task
@@ -151,6 +197,7 @@ class ExtensionService:
             if session.status != RESOLVE_EXPIRED:
                 session.expire()
             self._forget_choices(session)
+            self._cleanup_cookie(session)
         return self._public_view(session)
 
     async def cancel_resolve(self, resolve_id: str) -> dict:
@@ -164,6 +211,7 @@ class ExtensionService:
 
         session.cancel()
         self._forget_choices(session)
+        self._cleanup_cookie(session)
         task = self._tasks.get(session.resolve_id)
         if task is not None and not task.done():
             task.cancel()
@@ -240,10 +288,12 @@ class ExtensionService:
                 )
                 return
 
+            extract_args = [session.url, session.referer]
+            if session.cookie_file:
+                extract_args.append(session.cookie_file)
             concurrent_future = executor.submit(
                 self._client.extract,
-                session.url,
-                session.referer,
+                *extract_args,
             )
             future_submitted = True
             # This callback runs on the executor thread. Release the slot only
@@ -305,6 +355,13 @@ class ExtensionService:
             session.complete(info, choices, ttl=self._resolve_store.ttl)
             for choice_id in session.choice_map:
                 self._choice_index[choice_id] = session
+            if session.cookie_file:
+                loop = asyncio.get_running_loop()
+                self._cookie_timers[session.resolve_id] = loop.call_later(
+                    self._resolve_store.ttl + 1.0,
+                    self._expire_resolve_cookie,
+                    session,
+                )
         except asyncio.CancelledError:
             if session.status not in _TERMINAL:
                 session.cancel()
@@ -314,6 +371,8 @@ class ExtensionService:
             if session.status not in _TERMINAL:
                 session.fail(BridgeError(ERROR_RESOLVE_FAILED, str(exc), 502))
         finally:
+            if session.status != RESOLVE_COMPLETED:
+                self._cleanup_cookie(session)
             if slot_acquired and not future_submitted:
                 self._release_slot()
             self._tasks.pop(session.resolve_id, None)
@@ -360,6 +419,12 @@ class ExtensionService:
             fmt = choice.to_dict()
             if resolve_session.referer:
                 fmt["referer"] = resolve_session.referer
+            cookie_file = resolve_session.cookie_file
+            if cookie_file:
+                fmt["cookie_file"] = cookie_file
+                fmt["cookie_expires_at"] = int(
+                    time.time() + JOB_CREDENTIAL_TTL_SECONDS
+                )
 
             job = Job(
                 url=resolve_session.url,
@@ -371,17 +436,34 @@ class ExtensionService:
             )
 
             was_idle = bool(getattr(self._engine, "is_idle", False))
-            result = await self._engine.add_job(
-                job,
-                auto_start=bool(auto_start),
-                expected_session_id=session_id,
-            )
+            try:
+                result = await self._engine.add_job(
+                    job,
+                    auto_start=bool(auto_start),
+                    expected_session_id=session_id,
+                )
+            except Exception:
+                self._cleanup_cookie(resolve_session)
+                raise
             if result == ADD_SESSION_CHANGED:
+                self._cleanup_cookie(resolve_session)
                 raise BridgeError(ERROR_SESSION_CHANGED, "Session has changed", 409)
             if result == ADD_ENGINE_STOPPING:
+                self._cleanup_cookie(resolve_session)
                 raise BridgeError(ERROR_ENGINE_STOPPING, "Engine is stopping", 409)
             if result == ADD_SHUTTING_DOWN:
+                self._cleanup_cookie(resolve_session)
                 raise BridgeError(ERROR_SHUTTING_DOWN, "Application is shutting down", 503)
+
+            if result in ("queued", "resume"):
+                # The Job now owns the credential file; do not delete it when
+                # the resolve session reaches its TTL.
+                timer = self._cookie_timers.pop(resolve_session.resolve_id, None)
+                if timer is not None:
+                    timer.cancel()
+                resolve_session.cookie_file = None
+            else:
+                self._cleanup_cookie(resolve_session)
 
             started = bool(
                 auto_start
@@ -431,6 +513,79 @@ class ExtensionService:
             "api_version": 1,
         }
 
+    async def revoke_site_credentials(self, origin: str) -> dict:
+        """Revoke credential snapshots for one exact website origin."""
+        try:
+            normalized = normalize_origin(origin)
+        except ValueError as exc:
+            raise BridgeError(ERROR_INVALID_ORIGIN, str(exc), 400) from exc
+
+        async with self._enqueue_lock:
+            return await self._revoke_site_credentials_locked(normalized)
+
+    async def _revoke_site_credentials_locked(self, normalized: str) -> dict:
+        revoked_resolves = 0
+        tasks = []
+        for session in self._resolve_store.sessions():
+            if not session.cookie_file:
+                continue
+            if normalized not in {
+                origin_for_url(session.url),
+                origin_for_url(session.referer),
+            }:
+                continue
+
+            if session.status in _ACTIVE:
+                session.cancel()
+                task = self._tasks.get(session.resolve_id)
+                if task is not None and not task.done():
+                    tasks.append(task)
+            elif session.status == RESOLVE_COMPLETED:
+                session.fail(
+                    BridgeError(
+                        ERROR_CREDENTIAL_REVOKED,
+                        "The website login credential was revoked",
+                        410,
+                    )
+                )
+            else:
+                continue
+
+            self._forget_choices(session)
+            self._cleanup_cookie(session)
+            revoked_resolves += 1
+
+        for task in tasks:
+            task.cancel()
+
+        job_counts = {"revoked_jobs": 0, "running_jobs": 0}
+        revoke_jobs = getattr(self._engine, "revoke_credentials_for_origin", None)
+        if callable(revoke_jobs):
+            try:
+                result = revoke_jobs(normalized)
+                if inspect.isawaitable(result):
+                    result = await result
+                if isinstance(result, dict):
+                    job_counts.update(result)
+            except BridgeError:
+                raise
+            except Exception:  # noqa: BLE001
+                logger.exception("[extension] job credential revoke failed")
+
+        return {
+            "revoked_resolves": revoked_resolves,
+            "revoked_jobs": int(job_counts.get("revoked_jobs", 0)),
+            "running_jobs": int(job_counts.get("running_jobs", 0)),
+        }
+
+    def active_credential_paths(self) -> list[str]:
+        """Credential files still owned by in-memory resolve sessions."""
+        return [
+            session.cookie_file
+            for session in self._resolve_store.sessions()
+            if session.cookie_file
+        ]
+
     # ------------------------------------------------------------------
     # SHUTDOWN / CANCELLATION
     # ------------------------------------------------------------------
@@ -442,6 +597,7 @@ class ExtensionService:
             if session.status in _ACTIVE:
                 session.cancel()
                 self._forget_choices(session)
+                self._cleanup_cookie(session)
                 task = self._tasks.get(session.resolve_id)
                 if task is not None and not task.done():
                     tasks.append(task)
@@ -461,8 +617,27 @@ class ExtensionService:
             return
         self._shutting_down = True
         await self.cancel_all()
+        for timer in self._cookie_timers.values():
+            timer.cancel()
+        self._cookie_timers.clear()
+        for session in self._resolve_store.sessions():
+            self._cleanup_cookie(session)
         self._tasks.clear()
         self._choice_index.clear()
+
+    def _expire_resolve_cookie(self, session: ResolveSession) -> None:
+        self._cookie_timers.pop(session.resolve_id, None)
+        self._cleanup_cookie(session)
+
+    def _cleanup_cookie(self, session: ResolveSession) -> None:
+        timer = self._cookie_timers.pop(session.resolve_id, None)
+        if timer is not None:
+            timer.cancel()
+        path = session.cookie_file
+        if not path:
+            return
+        self._credentials.delete(path)
+        session.cookie_file = None
 
     # ------------------------------------------------------------------
     # INTERNALS
@@ -504,6 +679,7 @@ class ExtensionService:
             if session.status != RESOLVE_EXPIRED:
                 session.expire()
             self._forget_choices(session)
+            self._cleanup_cookie(session)
             raise BridgeError(ERROR_RESOLVE_EXPIRED, "Resolve session has expired", 410)
         if session.session_id != session_id:
             raise BridgeError(ERROR_SESSION_CHANGED, "Session has changed", 409)

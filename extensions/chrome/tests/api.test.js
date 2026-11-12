@@ -8,6 +8,7 @@ import {
   buildBaseUrl,
   isHttpUrl,
   validateBridgePort,
+  validateOrigin,
 } from "../api.js";
 
 function jsonResponse(status, payload) {
@@ -96,6 +97,30 @@ test("resolve, polling and cancel use the actual API contract", async () => {
   assert.equal(calls[2].init.method, "DELETE");
 });
 
+test("resolve forwards optional normalized cookie payload", async () => {
+  const { api, calls } = makeApi(() =>
+    jsonResponse(202, {
+      ok: true,
+      data: { resolve_id: "r1", status: "pending", poll_after_ms: 1000 },
+    }),
+  );
+  await api.resolve("https://example.test/video", "https://example.test/", [
+    {
+      domain: "example.test",
+      hostOnly: true,
+      httpOnly: true,
+      name: "sid",
+      path: "/",
+      secure: true,
+      value: "not-logged",
+      expirationDate: 1999999999,
+    },
+  ]);
+  const body = JSON.parse(calls[0].init.body);
+  assert.equal(body.cookies.length, 1);
+  assert.equal(body.cookies[0].name, "sid");
+});
+
 test("enqueue sends the same Idempotency-Key and no download path", async () => {
   const { api, calls } = makeApi(() =>
     jsonResponse(200, {
@@ -144,6 +169,26 @@ test("settings and open use token-authenticated calls", async () => {
   await api.open();
   assert.equal(calls[0].init.headers["X-VDT-Token"], "test-token");
   assert.equal(calls[1].init.headers["X-VDT-Token"], "test-token");
+});
+
+test("credential revoke sends only the exact origin", async () => {
+  assert.equal(validateOrigin("https://example.test"), "https://example.test");
+  assert.throws(() => validateOrigin("https://example.test/path"), VdtApiError);
+  assert.throws(() => validateOrigin("chrome-extension://abc"), VdtApiError);
+  assert.throws(() => validateOrigin("https://user:pass@example.test"), VdtApiError);
+
+  const { api, calls } = makeApi(() =>
+    jsonResponse(200, {
+      ok: true,
+      data: { revoked_resolves: 1, revoked_jobs: 2, running_jobs: 1 },
+    }),
+  );
+  const result = await api.revokeCredentials("https://example.test");
+  assert.equal(result.running_jobs, 1);
+  assert.equal(calls[0].url, "http://127.0.0.1:47821/api/v1/credentials/revoke");
+  assert.deepEqual(JSON.parse(calls[0].init.body), {
+    origin: "https://example.test",
+  });
 });
 
 test("errors map to stable VdtApiError codes", async () => {

@@ -37,6 +37,18 @@
       </section>
 
       <section class="card">
+        <h2>Website login session</h2>
+        <div id="cookie-site" class="hint">Open an HTTP/HTTPS page to manage site access.</div>
+        <label class="cookie-row" for="cookie-mode">
+          <input id="cookie-mode" type="checkbox">
+          <span>Use this website's Chrome login session</span>
+        </label>
+        <div id="cookie-status" class="hint" role="status"></div>
+        <button id="revoke-cookie" class="secondary wide" type="button">Revoke website permission</button>
+        <div id="cookie-sites" class="cookie-sites"></div>
+      </section>
+
+      <section class="card">
         <h2>Download path</h2>
         <label for="download-path">Current folder</label>
         <input id="download-path" type="text" spellcheck="false" placeholder="Waiting for VDT…">
