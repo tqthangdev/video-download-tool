@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 import requests
 import yt_dlp
 
+from core.download.browser_probe import is_ad_url
 from core.download.format_selector import VIDEO, VideoInfo, normalize_formats
 from core.download.segmented import (
     DEFAULT_CONNECTIONS,
@@ -813,6 +814,9 @@ class YtdlpClient:
                 candidates.append(f"{signed}{separator}sign={key}")
 
             for candidate in candidates:
+                if is_ad_url(candidate, page_url):
+                    logger.info("[scan] ignoring signed ad/tracker media: %s", candidate)
+                    continue
                 try:
                     formats = self._formats_from_url(candidate, page_url)
                 except Exception:
@@ -834,8 +838,16 @@ class YtdlpClient:
         text = html.replace("\\/", "/")  # JS-escaped slashes
         text = _RELATED_MEDIA_ATTR_RE.sub("", text)  # related-card previews
 
-        found = list(_MEDIA_URL_RE.findall(text))
-        found += [urljoin(page_url, m) for m in _RELATIVE_MEDIA_RE.findall(text)]
+        found = [
+            url
+            for url in _MEDIA_URL_RE.findall(text)
+            if not is_ad_url(url, page_url)
+        ]
+        found += [
+            url
+            for m in _RELATIVE_MEDIA_RE.findall(text)
+            if not is_ad_url(url := urljoin(page_url, m), page_url)
+        ]
 
         def rank(url):
             clean = url.split("?")[0].lower()
@@ -989,7 +1001,7 @@ class YtdlpClient:
             player_url, player_html = fetched
 
             signed = self._config_api_manifest(player_url, player_html, page_url)
-            if signed:
+            if signed and not is_ad_url(signed, player_url):
                 manifests.append((signed, player_url))
 
             manifests.extend(
@@ -1012,6 +1024,9 @@ class YtdlpClient:
         headers the manifest needed.
         """
         for candidate, found_on in candidates:
+            if is_ad_url(candidate, found_on):
+                logger.info("[scan] ignoring ad/tracker media: %s", candidate)
+                continue
             for referer in self._referers_for(candidate, found_on):
                 try:
                     formats = self._formats_from_url(candidate, referer)
@@ -1210,9 +1225,20 @@ class YtdlpClient:
         path = urlparse(target_url).path.lower()
         if path.endswith((".m3u8", ".mpd")):
             return False
-        return path.endswith((".mp4", ".m4v", ".webm")) or (
+        if path.endswith((".mp4", ".m4v", ".webm")) or (
             str(fmt.get("ext") or "").lower() == "mp4"
-        )
+        ):
+            return True
+
+        # Some sites expose a direct MP4 through a wrapper endpoint such as
+        # remote_control.php?file=clip.mp4. Range requests still work, and
+        # multiple connections avoid a server that drops one long download.
+        source_path = urlparse(str(fmt.get("source_url") or "")).path.lower()
+        if source_path and not source_path.endswith(
+            (".mp4", ".m4v", ".webm", ".mkv", ".m3u8", ".mpd", ".ts")
+        ):
+            return True
+        return False
 
     def _browser_manifest(
         self,
@@ -1221,7 +1247,11 @@ class YtdlpClient:
     ) -> Optional[tuple[str, str]]:
         """Browser fallback, reusing a recent result and rejecting related cards."""
         cached = self._cached_manifest(page_url)
-        if cached is not None and cached[0] not in related_previews:
+        if (
+            cached is not None
+            and cached[0] not in related_previews
+            and not is_ad_url(cached[0], page_url)
+        ):
             logger.info("[scan] reusing cached browser manifest")
             return cached
 
@@ -1230,6 +1260,9 @@ class YtdlpClient:
             return None
         if resolved[0] in related_previews:
             logger.info("[scan] browser only found a related-video preview; ignoring it")
+            return None
+        if is_ad_url(resolved[0], page_url):
+            logger.info("[scan] browser only found ad/tracker media; ignoring it")
             return None
         self._remember_manifest(page_url, resolved[0], resolved[1])
         return resolved
@@ -1430,6 +1463,7 @@ class YtdlpClient:
             "outtmpl": build_output_template(job.title),
             "paths": {"home": str(temp_dir)},
             "progress_hooks": [progress_hook],
+            "final_ext": output_ext,
         })
         if job_cookie_file:
             valid_cookie = self._validate_cookie_file(job_cookie_file)
@@ -1483,7 +1517,16 @@ class YtdlpClient:
                 return DownloadResult(False, error=app_error(OUTPUT_MISSING))
 
             job.save_path.mkdir(parents=True, exist_ok=True)
-            final_path = job.save_path / produced.name
+            final_name = produced.name
+            expected_suffix = f".{output_ext.lower()}"
+            if produced.suffix.lower() != expected_suffix:
+                # Some direct media URLs end in .php or another wrapper
+                # extension. yt-dlp keeps that suffix even when final_ext is
+                # known, so normalize it to the format the Job promises.
+                final_name = expected_output_path(
+                    job.save_path, job.title, output_ext
+                ).name
+            final_path = job.save_path / final_name
             shutil.move(str(produced), str(final_path))
             return DownloadResult(True, output_file=str(final_path))
         except OSError as exc:

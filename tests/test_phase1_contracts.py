@@ -10,7 +10,8 @@ import pytest
 from PyQt6.QtCore import QObject, QSettings
 from PyQt6.QtWidgets import QApplication
 
-from core.download.format_selector import AUDIO, VIDEO, FormatChoice, VideoInfo
+from core.download.format_selector import AUDIO, VIDEO, FormatChoice, VideoFormat, VideoInfo
+import core.download.ytdlp as ytdlp_module
 from core.download.ytdlp import DownloadResult, YtdlpClient
 from core.engine import (
     ADD_ENGINE_STOPPING,
@@ -255,6 +256,113 @@ def test_enqueue_at_worker_exit_is_picked_up_after_restart():
         assert engine.state == STATE_IDLE
 
     asyncio.run(scenario())
+
+
+def test_media_scan_rejects_ad_creative_candidates():
+    html = """
+    <video src="https://ht-cdn2.adtng.com/a7/creatives/1/49/827210/1201555/1201555_video_low.mp4"></video>
+    <script>var stream = "https://cdn.example.test/real/master.m3u8";</script>
+    """
+    candidates = YtdlpClient._media_candidates(
+        html,
+        "https://www.fpo.xxx/video/810679/example/",
+    )
+    assert all("adtng.com" not in url for url in candidates)
+    assert any("cdn.example.test" in url for url in candidates)
+
+    client = YtdlpClient({})
+    client._formats_from_url = lambda _url, _referer=None: [
+        VideoFormat(format_id="v", type=VIDEO, ext="mp4", height=720)
+    ]
+    resolved = client._resolve_manifest(
+        [
+            (
+                "https://ht-cdn2.adtng.com/a7/creatives/1/49/827210/1201555/1201555_video_low.mp4",
+                "https://www.fpo.xxx/video/810679/example/",
+            ),
+            (
+                "https://cdn.example.test/real/master.m3u8",
+                "https://www.fpo.xxx/video/810679/example/",
+            ),
+        ]
+    )
+    assert resolved is not None
+    assert resolved[0] == "https://cdn.example.test/real/master.m3u8"
+
+
+def test_wrapper_media_url_can_use_segmented_ranges():
+    client = YtdlpClient({"download_connections": 8})
+    fmt = {
+        "type": "video",
+        "format_id": "v",
+        "output_ext": "mp4",
+        "source_url": "https://example.test/remote_control.php?file=clip.mp4",
+    }
+    assert client._can_segment(
+        fmt,
+        "https://example.test/remote_control.php?file=clip.mp4",
+        "mp4",
+        8,
+    ) is True
+
+
+def test_download_forces_known_final_extension_for_php_media_url(
+    tmp_path, monkeypatch
+):
+    captured = []
+
+    class FakeYDL:
+        def __init__(self, params):
+            self.params = params
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, urls):
+            captured.append((urls, self.params))
+            return 0
+
+    monkeypatch.setattr(ytdlp_module.yt_dlp, "YoutubeDL", FakeYDL)
+    client = YtdlpClient({})
+    client._move_output_out = lambda _job, _temp, _ext: DownloadResult(
+        True, str(tmp_path / "out.mp4")
+    )
+    job = Job(
+        url="https://example.test/remote_control.php?file=video.mp4&token=x",
+        title="video",
+        save_path=tmp_path,
+        id=1,
+        selected_format={
+            "format_id": "best",
+            "type": "video",
+            "output_ext": "mp4",
+        },
+    )
+
+    result = client._download(job)
+    assert result.ok is True
+    assert captured[0][1]["final_ext"] == "mp4"
+
+
+def test_move_output_normalizes_wrapper_extension(tmp_path):
+    temp_dir = tmp_path / "temp"
+    temp_dir.mkdir()
+    produced = temp_dir / "video.php"
+    produced.write_bytes(b"video")
+    job = Job(
+        url="https://example.test/remote_control.php?file=video.mp4",
+        title="video",
+        save_path=tmp_path,
+    )
+
+    result = YtdlpClient._move_output_out(job, temp_dir, "mp4")
+    assert result.ok is True
+    assert result.output_file == str(tmp_path / "video.mp4")
+    assert (tmp_path / "video.mp4").read_bytes() == b"video"
+    assert not temp_dir.exists()
 
 
 def test_late_job_uses_idle_worker_without_waiting_for_active_job(tmp_path):

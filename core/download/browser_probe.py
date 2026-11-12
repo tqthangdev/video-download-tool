@@ -101,6 +101,7 @@ AD_HOSTS = (
     "exoclick.com",
     "juicyads.com",
     "trafficjunky.net",
+    "adtng.com",
     "ad-delivery.net",
     "adnium.com",
     "clickadu.com",
@@ -116,7 +117,7 @@ AD_HOSTS = (
 )
 
 AD_PATH_RE = re.compile(
-    r"(?:^|[/._-])(?:ads?|adserver|advert(?:ising)?|banner|popunder|prebid)(?:[/._-]|$)",
+    r"(?:^|[/._-])(?:ads?|adserver|advert(?:ising)?|banner|popunder|prebid|creatives?)(?:[/._-]|$)",
     re.I,
 )
 AD_FRAME_RE = re.compile(
@@ -768,6 +769,11 @@ def _is_ad_url(url: str, page_url: str) -> bool:
     if any(host == blocked or host.endswith("." + blocked) for blocked in AD_HOSTS):
         return True
     return bool(AD_PATH_RE.search(parsed.path))
+
+
+def is_ad_url(url: str, page_url: str = "") -> bool:
+    """Public ad/tracker check shared by the static and browser scans."""
+    return _is_ad_url(url, page_url)
 
 
 def _is_ad_frame(frame_url: str, page_url: str) -> bool:
