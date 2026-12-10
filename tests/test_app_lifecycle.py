@@ -913,6 +913,10 @@ def test_queue_buttons_disable_start_while_paused_or_running():
             self.btn_resume = Button()
             self.btn_pause = Button()
             self.paused_status = False
+            self.items = True
+
+        def has_items(self):
+            return self.items
 
         def has_status(self, status):
             return status == "Paused" and self.paused_status
@@ -923,8 +927,9 @@ def test_queue_buttons_disable_start_while_paused_or_running():
             self.is_paused = paused
             self.is_idle = not running and not paused
 
-    def update(engine, paused_status=False):
+    def update(engine, paused_status=False, items=True):
         right = Right()
+        right.items = items
         right.paused_status = paused_status
         MainWindow._update_buttons(SimpleNamespace(right=right, engine=engine))
         return right
@@ -933,6 +938,8 @@ def test_queue_buttons_disable_start_while_paused_or_running():
     assert idle.btn_start.enabled is True
     assert idle.btn_resume.enabled is False
     assert idle.btn_pause.enabled is False
+
+    assert update(Engine(), items=False).btn_start.enabled is False
 
     running = update(Engine(running=True))
     assert running.btn_start.enabled is False

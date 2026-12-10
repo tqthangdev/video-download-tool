@@ -134,6 +134,12 @@ class VideoPreview(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
+        self.placeholder = QLabel(tr("preview_hint"))
+        self.placeholder.setObjectName("meta_label")
+        self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.placeholder.setWordWrap(True)
+
+        layout.addWidget(self.placeholder, 1)
         layout.addWidget(self._build_preview(), 1)
         layout.addWidget(self._build_loading(), 1)
         self.set_loading(False)
@@ -266,6 +272,7 @@ class VideoPreview(QWidget):
         """Show/hide the loading spinner, replacing the preview content."""
         if on:
             self.clear()
+            self.placeholder.hide()
             self.preview_panel.hide()
             self.loading_text.setText(tr("loading_preview"))
             self.loading_panel.show()
@@ -273,7 +280,12 @@ class VideoPreview(QWidget):
         else:
             self.movie.stop()
             self.loading_panel.hide()
-            self.preview_panel.show()
+            self._show_content()
+
+    def _show_content(self):
+        """The preview when there is a video, otherwise the hint."""
+        self.placeholder.setVisible(not self._showing_video)
+        self.preview_panel.setVisible(self._showing_video)
 
     # ------------------------------------------------------------------
     # POPULATION
@@ -293,6 +305,7 @@ class VideoPreview(QWidget):
             f"{tr('uploader_label')}: {video_info.uploader}" if video_info.uploader else ""
         )
         self._showing_video = True
+        self._show_content()
         self.set_thumbnail(thumbnail)
 
         self._choices = list(choices)
@@ -367,9 +380,12 @@ class VideoPreview(QWidget):
 
         self.empty_label.hide()
         self.format_area.hide()
+        if self.loading_panel.isHidden():
+            self._show_content()
         self.formatChanged.emit(None)
 
     def retranslate(self):
+        self.placeholder.setText(tr("preview_hint"))
         self.type_label.setText(tr("formats_label"))
         self.rb_video.setText(tr("format_video"))
         self.rb_audio.setText(tr("format_audio"))

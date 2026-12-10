@@ -6,6 +6,8 @@ TRANSLATIONS = {
         "app_title": "Video Download Tool",
         "paste": "Dán",
         "folder": "Thư mục",
+        "preview_hint": "Dán link video để xem trước tại đây.",
+        "queue_empty_hint": "Chưa có video nào trong hàng đợi.",
         "settings": "Cài đặt",
         "add_queue": "Thêm vào hàng đợi",
         # Menu
@@ -233,7 +235,9 @@ TRANSLATIONS = {
         # Common
         "app_title": "Video Download Tool",
         "paste": "Paste",
-        "folder": "Browser",
+        "folder": "Browse",
+        "preview_hint": "Paste a video link to preview it here.",
+        "queue_empty_hint": "No videos in the queue yet.",
         "settings": "Settings",
         "add_queue": "Add Queue",
         # Menu

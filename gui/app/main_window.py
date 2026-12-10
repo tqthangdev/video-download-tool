@@ -127,6 +127,7 @@ class MainWindow(QWidget):
         self.right.btn_resume.clicked.connect(self.toggle_resume_engine)
         self.right.btn_pause.clicked.connect(self.toggle_pause_engine)
         self.right.deleteRequested.connect(self.delete_job)
+        self.right.queueChanged.connect(self._update_buttons)
         self.engine.progress.connect(self.right.update_progress)
         self.engine.finished.connect(self._update_buttons)
         self.engine.finished.connect(self._on_engine_finished)
@@ -1023,7 +1024,7 @@ class MainWindow(QWidget):
 
     def _update_buttons(self):
         can_resume = self.right.has_status("Paused")
-        self.right.btn_start.setEnabled(self.engine.is_idle)
+        self.right.btn_start.setEnabled(self.engine.is_idle and self.right.has_items())
         if self.engine.running:
             self.right.btn_resume.setEnabled(False)
             self.right.btn_pause.setEnabled(True)

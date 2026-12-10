@@ -1,5 +1,7 @@
 from PyQt6.QtWidgets import (
     QGroupBox,
+    QLabel,
+    QStackedWidget,
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
@@ -8,12 +10,13 @@ from PyQt6.QtWidgets import (
     QPushButton,
 )
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QKeySequence, QShortcut
 
 from gui.panels.queue_delegate import QueueDelegate
 from core.i18n import tr
 from core.utils import format_size
 
-ROW_HEIGHT = 40
+ROW_HEIGHT = 48
 
 TERMINAL_STATUSES = ("Done", "Invalid stream", "Credential expired")
 
@@ -28,6 +31,8 @@ class RightPanel(QWidget):
     # Emitted when the user clicks the trash icon on a job in the queue list.
     # MainWindow connects this signal to call engine.del_job(key).
     deleteRequested = pyqtSignal(str)
+    # Emitted whenever jobs are added to or removed from the visible queue.
+    queueChanged = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -61,6 +66,19 @@ class RightPanel(QWidget):
         self._delegate.deleteRequested.connect(self.deleteRequested)
         self.queue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
+        delete_key = QShortcut(QKeySequence(QKeySequence.StandardKey.Delete), self.queue_list)
+        delete_key.setContext(Qt.ShortcutContext.WidgetShortcut)
+        delete_key.activated.connect(self._delete_current)
+
+        self.empty_label = QLabel(tr("queue_empty_hint"))
+        self.empty_label.setObjectName("meta_label")
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setWordWrap(True)
+
+        self.queue_stack = QStackedWidget()
+        self.queue_stack.addWidget(self.empty_label)
+        self.queue_stack.addWidget(self.queue_list)
+
         self.row_buttons = QWidget()
         self.row_buttons.setLayout(btn_row)
 
@@ -70,7 +88,7 @@ class RightPanel(QWidget):
         group_layout.setSpacing(4)
         group_layout.addWidget(self.row_buttons)
         group_layout.addSpacing(8)
-        group_layout.addWidget(self.queue_list)
+        group_layout.addWidget(self.queue_stack)
 
         layout.addWidget(self.queue_group)
 
@@ -82,14 +100,26 @@ class RightPanel(QWidget):
         self.btn_resume.setText(tr("resume"))
         self.btn_pause.setText(tr("pause"))
         self.btn_clear.setText(tr("clear_done"))
+        self.empty_label.setText(tr("queue_empty_hint"))
         self._update_queue_label()
 
     def _update_queue_label(self):
         count = self.queue_list.count()
+        self.queue_stack.setCurrentWidget(self.queue_list if count else self.empty_label)
+        self.queueChanged.emit()
         if count:
             self.queue_group.setTitle(tr("queue_with_count").format(count=count))
         else:
             self.queue_group.setTitle(tr("queue"))
+
+    def has_items(self) -> bool:
+        return self.queue_list.count() > 0
+
+    def _delete_current(self):
+        item = self.queue_list.currentItem()
+        data = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if data and data.get("key"):
+            self.deleteRequested.emit(data["key"])
 
     def _find(self, key):
         for i in range(self.queue_list.count()):

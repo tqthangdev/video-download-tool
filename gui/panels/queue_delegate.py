@@ -1,4 +1,4 @@
-from PyQt6.QtWidgets import QStyledItemDelegate
+from PyQt6.QtWidgets import QStyle, QStyledItemDelegate
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPixmap
 from PyQt6.QtCore import Qt, QRect, QEvent, pyqtSignal
 
@@ -91,6 +91,9 @@ class QueueDelegate(QStyledItemDelegate):
         painter.save()
         rect = option.rect
 
+        if option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
+            painter.fillRect(rect, QColor(theme.color("menu_hover")))
+
         # ================= TRASH ICON =================
         trash_rect = self._trash_rect(rect)
         if not self.trash_pixmap.isNull():
@@ -100,7 +103,7 @@ class QueueDelegate(QStyledItemDelegate):
         # Layout: [trash] title format  /  [trash] status
         # The trash icon is centered vertically, so both lines start to its right.
         text_left = trash_rect.right() + self.TRASH_GAP
-        text_width = max(0, rect.right() - text_left)
+        text_width = max(0, rect.right() - theme.SPACE_SM - text_left)
         text_rect = QRect(
             text_left,
             rect.top() + self.TRASH_TOP_PADDING,
