@@ -32,6 +32,7 @@ class HelpDialog(QDialog):
 
         buttons = QDialogButtonBox()
         btn_ok = buttons.addButton(tr("ok"), QDialogButtonBox.ButtonRole.AcceptRole)
+        btn_ok.setObjectName("primary")
         btn_ok.clicked.connect(self.accept)
 
         layout.addWidget(title_label)

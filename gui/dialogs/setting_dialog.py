@@ -150,6 +150,7 @@ class SettingDialog(QDialog):
 
         buttons = QDialogButtonBox()
         btn_apply = buttons.addButton(tr("apply"), QDialogButtonBox.ButtonRole.AcceptRole)
+        btn_apply.setObjectName("primary")
         btn_cancel = buttons.addButton(tr("cancel"), QDialogButtonBox.ButtonRole.RejectRole)
         btn_apply.clicked.connect(self._on_apply)
         btn_cancel.clicked.connect(self.reject)

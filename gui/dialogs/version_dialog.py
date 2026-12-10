@@ -131,6 +131,7 @@ class VersionDialog(QDialog):
         self.btn_update = self.buttons.addButton(
             tr("update"), QDialogButtonBox.ButtonRole.AcceptRole
         )
+        self.btn_update.setObjectName("primary")
         self.btn_later = self.buttons.addButton(
             tr("later"), QDialogButtonBox.ButtonRole.RejectRole
         )

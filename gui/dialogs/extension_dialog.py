@@ -60,7 +60,7 @@ class ExtensionDialog(QDialog):
 
         # Main layout
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 18, 18, 16)
+        layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
 
         description = QLabel(tr("extension_config_description"))
@@ -261,6 +261,7 @@ class ExtensionDialog(QDialog):
         )
 
         btn_apply.setDefault(True)
+        btn_apply.setObjectName("primary")
 
         btn_apply.clicked.connect(self._on_apply)
         btn_cancel.clicked.connect(self.reject)

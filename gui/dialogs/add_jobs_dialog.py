@@ -57,7 +57,7 @@ class AddJobsDialog(QDialog):
         button_row.addWidget(self.btn_cancel)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
         layout.addWidget(self.label)
         layout.addWidget(self.progress)
