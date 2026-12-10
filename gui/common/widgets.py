@@ -1,6 +1,6 @@
 """Shared small widget factories used across the GUI panels."""
 
-from PyQt6.QtCore import QSize, Qt
+from PyQt6.QtCore import QPoint, QSize, Qt
 from PyQt6.QtGui import QColor, QIcon, QPalette
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -86,6 +86,7 @@ class _HoverCombo(QComboBox):
 
     def showPopup(self):
         super().showPopup()
+        self._place_popup_below()
         # Apply after the popup is up: the stylesheet installs its own item
         # delegate while the popup is being polished.
         view = self.view()
@@ -95,6 +96,16 @@ class _HoverCombo(QComboBox):
             self._hover_delegate = _PopupHighlightDelegate(view)
         view.setItemDelegate(self._hover_delegate)
         view.viewport().update()
+
+
+    def _place_popup_below(self):
+        """Open under the box, shrinking the list rather than flipping up."""
+        popup = self.view().window()
+        top_left = self.mapToGlobal(QPoint(0, self.height()))
+        room = self.screen().availableGeometry().bottom() - top_left.y() + 1
+        popup.setGeometry(
+            top_left.x(), top_left.y(), popup.width(), min(popup.height(), room)
+        )
 
 
 def make_combo() -> QComboBox:

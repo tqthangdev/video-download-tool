@@ -76,6 +76,8 @@ class LeftPanel(QWidget):
 
         self.btn_add = QPushButton(tr("add_queue"))
         self.btn_add.setObjectName("primary")
+        # It gets disabled after use; do not let a click hand focus onwards.
+        self.btn_add.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.btn_add.setDisabled(True)
 
         # ================= OPTIONS =================

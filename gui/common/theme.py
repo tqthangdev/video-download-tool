@@ -247,6 +247,9 @@ QLineEdit#session_name_input[readOnly="true"] {{
     padding: 0px;
     color: {p['text']};
 }}
+QComboBox {{
+    combobox-popup: 0;
+}}
 QComboBox::drop-down {{
     subcontrol-origin: padding;
     subcontrol-position: top right;
@@ -314,9 +317,6 @@ QGroupBox QLabel, QGroupBox QCheckBox, QGroupBox QRadioButton {{
 }}
 QSplitter::handle {{
     background: transparent;
-}}
-QCheckBox:focus, QRadioButton:focus {{
-    color: {p['accent']};
 }}
 QRadioButton::indicator {{
     width: 14px;
