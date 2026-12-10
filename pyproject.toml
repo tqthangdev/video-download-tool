@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "video-download-tool"
-version = "1.6.2"
+version = "1.6.3"
 description = "Desktop video/audio downloader built on yt-dlp (PyQt6 GUI)"
 readme = { file = "docs/README.MD", content-type = "text/markdown" }
 requires-python = ">=3.10"
