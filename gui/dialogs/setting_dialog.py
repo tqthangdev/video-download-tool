@@ -103,7 +103,6 @@ class SettingDialog(QDialog):
             )
 
             row = QWidget()
-            row.setFixedHeight(26)
             row_layout = QHBoxLayout(row)
             row_layout.setContentsMargins(0, 0, 0, 0)
             row_layout.setSpacing(4)
