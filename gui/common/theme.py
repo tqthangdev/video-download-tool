@@ -22,6 +22,15 @@ LIGHT = "light"
 DARK = "dark"
 THEMES = (SYSTEM, LIGHT, DARK)
 
+# Spacing scale (4px steps) and font sizes (px), shared by layouts and styles.
+SPACE_XS = 4
+SPACE_SM = 8
+SPACE_MD = 12
+SPACE_LG = 16
+FONT_SM = 12
+FONT_MD = 14
+FONT_LG = 16
+
 # Qt resolves relative url(...) paths inside a stylesheet against the current
 # working directory, not the application directory. In a frozen build the
 # assets live under the bundle (_MEIPASS/assets) while the cwd can be anywhere,
@@ -34,9 +43,9 @@ PALETTES = {
         "text": "#d4d4d4",
         "text_strong": "#e0e0e0",
         "text_dim": "#9e9e9e",
-        "title": "#ff9800",
+        "title": "#e0e0e0",
         "badge": "#ff3b30",
-        "accent": "#4CAF50",
+        "accent": "#66bb6a",
         "button_bg": "#3a3a3a",
         "button_border": "#555555",
         "button_hover": "#4a4a4a",
@@ -45,27 +54,36 @@ PALETTES = {
         "button_off_border": "#3a3a3a",
         "button_off_text": "#6e6e6e",
         "input_bg": "#2d2d2d",
-        "input_border": "#ffffff",
+        "input_border": "#4a4a4a",
         "input_focus_bg": "#333333",
-        "surface": "#1e1e1e",
-        "surface_border": "#ffffff",
-        "group_border": "#555555",
+        "surface": "#252526",
+        "surface_border": "#3c3c3c",
+        "group_border": "#3c3c3c",
         "group_title": "#9e9e9e",
         "scroll_handle": "#4a4a4a",
         "scroll_line": "#3a3a3a",
         "menu_bg": "#1e1e1e",
-        "menu_border": "#555555",
+        "menu_border": "#4a4a4a",
         "menu_hover": "#3a3a3a",
+        "panel": "#252526",
+        "on_accent": "#102a12",
+        "accent_hover": "#81c784",
+        "accent_pressed": "#4caf50",
+        "status_done": "#64b5f6",
+        "status_waiting": "#ffca28",
+        "status_error": "#ef5350",
+        "status_paused": "#9e9e9e",
+        "status_active": "#81c784",
         "icon_suffix": "",
     },
     LIGHT: {
-        "window": "#f4f4f4",
+        "window": "#eef0f2",
         "text": "#202020",
         "text_strong": "#202020",
         "text_dim": "#6b6b6b",
-        "title": "#e07b00",
+        "title": "#202020",
         "badge": "#d32f2f",
-        "accent": "#4CAF50",
+        "accent": "#2e7d32",
         "button_bg": "#e9e9e9",
         "button_border": "#bdbdbd",
         "button_hover": "#dedede",
@@ -74,24 +92,29 @@ PALETTES = {
         "button_off_border": "#dcdcdc",
         "button_off_text": "#a0a0a0",
         "input_bg": "#ffffff",
-        "input_border": "#bdbdbd",
+        "input_border": "#b8bcc2",
         "input_focus_bg": "#ffffff",
         "surface": "#ffffff",
-        "surface_border": "#bdbdbd",
-        "group_border": "#c4c4c4",
+        "surface_border": "#d5d8dc",
+        "group_border": "#d5d8dc",
         "group_title": "#6b6b6b",
         "scroll_handle": "#c0c0c0",
         "scroll_line": "#d8d8d8",
         "menu_bg": "#ffffff",
         "menu_border": "#bdbdbd",
         "menu_hover": "#e6e6e6",
+        "panel": "#ffffff",
+        "on_accent": "#ffffff",
+        "accent_hover": "#276b2b",
+        "accent_pressed": "#1b5e20",
+        "status_done": "#1565c0",
+        "status_waiting": "#8a6100",
+        "status_error": "#c62828",
+        "status_paused": "#616161",
+        "status_active": "#2e7d32",
         "icon_suffix": "-light",
     },
 }
-
-# Selection gradient shared by menus and combo popups (identical on both themes,
-# with dark text drawn on top of it).
-_GRADIENT = "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #66bb6a, stop:1 #4caf50)"
 
 _theme = SYSTEM
 _palette = PALETTES[DARK]
@@ -222,8 +245,8 @@ QComboBox QAbstractItemView::item {{
 }}
 QComboBox QAbstractItemView::item:hover,
 QComboBox QAbstractItemView::item:selected {{
-    background: {_GRADIENT};
-    color: #1e1e1e;
+    background: {p['accent']};
+    color: {p['on_accent']};
 }}
 QSpinBox::up-button, QSpinBox::down-button {{
     background: transparent;
@@ -316,23 +339,23 @@ QToolButton:hover {{
     background: transparent;
 }}
 QLabel#video_title {{
-    font-size: 16px;
+    font-size: {FONT_LG}px;
     font-weight: bold;
     color: {p['title']};
 }}
 QLabel#dialog_title {{
-    font-size: 14px;
+    font-size: {FONT_MD}px;
     font-weight: bold;
     color: {p['title']};
 }}
 QLabel#live_badge {{
-    font-size: 12px;
+    font-size: {FONT_SM}px;
     font-weight: bold;
     color: {p['badge']};
 }}
 QLabel#meta_label {{
     color: {p['text_dim']};
-    font-size: 12px;
+    font-size: {FONT_SM}px;
 }}
 QMenuBar {{
     background-color: {p['window']};
@@ -357,8 +380,8 @@ QMenu::item:disabled {{
     color: {p['button_off_text']};
 }}
 QMenu::item:selected {{
-    background: {_GRADIENT};
-    color: #1e1e1e;
+    background: {p['accent']};
+    color: {p['on_accent']};
 }}
 QMenu::separator {{
     height: 1px;

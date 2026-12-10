@@ -1,7 +1,7 @@
 """Shared small widget factories used across the GUI panels."""
 
-from PyQt6.QtCore import QPointF, QSize
-from PyQt6.QtGui import QBrush, QColor, QIcon, QLinearGradient, QPalette
+from PyQt6.QtCore import QSize
+from PyQt6.QtGui import QColor, QIcon, QPalette
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -46,16 +46,12 @@ class _HoverIconButton(QToolButton):
 
 
 class _PopupHighlightDelegate(QStyledItemDelegate):
-    """Paints the green highlight behind a hovered/selected combo popup item.
+    """Paints the accent highlight behind a hovered/selected combo popup item.
 
     A stylesheet `::item:hover` rule is unreliable on a QComboBox popup, so the
     background is drawn here (and the base style is asked to skip its own
     hover/selection fill, leaving just the text).
     """
-
-    TOP = "#66bb6a"
-    BOTTOM = "#4caf50"
-    TEXT = "#1e1e1e"
 
     def paint(self, painter, option, index):
         highlighted = bool(
@@ -64,23 +60,19 @@ class _PopupHighlightDelegate(QStyledItemDelegate):
         )
         opt = QStyleOptionViewItem(option)
         if highlighted:
-            gradient = QLinearGradient(
-                QPointF(option.rect.topLeft()), QPointF(option.rect.bottomLeft())
-            )
-            gradient.setColorAt(0.0, QColor(self.TOP))
-            gradient.setColorAt(1.0, QColor(self.BOTTOM))
-            painter.fillRect(option.rect, QBrush(gradient))
+            painter.fillRect(option.rect, QColor(theme.color("accent")))
+            text = QColor(theme.color("on_accent"))
 
             opt.state = opt.state & ~(
                 QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Selected
             )
-            opt.palette.setColor(QPalette.ColorRole.Text, QColor(self.TEXT))
-            opt.palette.setColor(QPalette.ColorRole.HighlightedText, QColor(self.TEXT))
+            opt.palette.setColor(QPalette.ColorRole.Text, text)
+            opt.palette.setColor(QPalette.ColorRole.HighlightedText, text)
         super().paint(painter, opt, index)
 
 
 class _HoverCombo(QComboBox):
-    """A combo box whose popup items highlight with a green gradient.
+    """A combo box whose popup items highlight in the accent colour.
 
     A stylesheet `::item` rule makes Qt install its own item delegate, so ours
     is (re)applied right before the popup is shown — the last one wins.
@@ -106,7 +98,7 @@ class _HoverCombo(QComboBox):
 
 
 def make_combo() -> QComboBox:
-    """A combo box with the green hover highlight on its popup items."""
+    """A combo box with the accent hover highlight on its popup items."""
     return _HoverCombo()
 
 

@@ -20,7 +20,7 @@ class QueueDelegate(QStyledItemDelegate):
 
     # The whole download status line (progress, speed, ETA, connections and
     # size) uses the smallest font the theme already has, fixed at 12px.
-    STATUS_FONT_PX = 12
+    STATUS_FONT_PX = theme.FONT_SM
 
     # Long status text is elided; its font is never resized to fit.
 
@@ -186,13 +186,13 @@ class QueueDelegate(QStyledItemDelegate):
 
 def _status_color(status: str) -> str:
     if status in ("Done", "Finished"):
-        return "#2196F3"
+        return theme.color("status_done")
     if status == "Waiting":
-        return "#FFC107"
+        return theme.color("status_waiting")
     if status in ("Error", "Failed", "Invalid stream"):
-        return "#F44336"
+        return theme.color("status_error")
     if status == "Paused":
-        return "#9E9E9E"
+        return theme.color("status_paused")
     if status.startswith(("Downloading", "Processing", "Starting")):
-        return "#4CAF50"
+        return theme.color("status_active")
     return theme.color("text_strong")
