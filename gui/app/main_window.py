@@ -92,6 +92,8 @@ class MainWindow(QWidget):
         self.tray = None
 
         self.init_ui()
+        # Otherwise Qt gives the first input (the URL box) the focus on startup.
+        self.setFocus()
         self._update_buttons()
         self._update_session_label()
 
