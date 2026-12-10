@@ -239,7 +239,7 @@ The browser fallback bundles the Playwright Python package but **not** a browser
 ```
 run.py                  entry point (Qt + asyncio bridge, --update dispatch)
 start.sh / start.bat    launchers (run.py + scripts/setup.sh if needed)
-version.json            the running build's version
+pyproject.toml          dependencies + the app version
 core/                   headless backend (no Qt except engine.py)
   download/             yt-dlp pipeline + browser media probe (extraction, download, formats)
   storage/              queue persistence (SQLite job store + session registry)

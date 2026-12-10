@@ -8,12 +8,12 @@ before the updater is allowed to touch the running app.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 from pathlib import Path
 from typing import Optional
 
 from core.updater.checker import ReleaseAsset
+from core.updater.version import VERSION_FILE, read_project_version
 
 CHUNK_BYTES = 1024 * 1024
 
@@ -22,7 +22,6 @@ INTERNAL_DIR = "_internal"
 
 # What a valid package must contain, per platform.
 ENTRY_POINTS = ("VideoDownloadTool.exe", "VideoDownloadTool", "run.py")
-VERSION_FILE = "version.json"
 
 
 def sha256_of(path: Path) -> str:
@@ -55,9 +54,9 @@ def verify_download(path: Path, asset: ReleaseAsset) -> bool:
 
 
 def version_file(root: Path) -> Optional[Path]:
-    """The package's version.json: next to the executable, or inside the bundle.
+    """The package's pyproject.toml: next to the executable, or inside the bundle.
 
-    A PyInstaller onedir build keeps bundled data (including version.json) in
+    A PyInstaller onedir build keeps bundled data (including pyproject.toml) in
     the `_internal` folder, while a source checkout has it at the top level.
     """
     for candidate in (root / VERSION_FILE, root / INTERNAL_DIR / VERSION_FILE):
@@ -71,10 +70,9 @@ def _package_version(root: Path) -> str:
     if path is None:
         return ""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, AttributeError):
+        return read_project_version(path).lstrip("vV")
+    except (OSError, ValueError, KeyError, TypeError):
         return ""
-    return str(data.get("version") or "").strip().lstrip("vV")
 
 
 def has_entry_point(root: Path) -> bool:
@@ -107,7 +105,7 @@ def find_app_root(extracted: Path) -> Optional[Path]:
 def validate_package(extracted: Path, version: str) -> Optional[Path]:
     """Validate an extracted package; returns its app root, or None when invalid.
 
-    A valid package has an entry point and a version.json whose version matches
+    A valid package has an entry point and a pyproject.toml whose version matches
     the release we downloaded — so a half-extracted or wrong archive is refused
     before anything is replaced.
     """

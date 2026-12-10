@@ -3,27 +3,38 @@ core/updater/version.py
 
 The running build's version, and how versions are compared.
 
-The version lives in one place — `version.json` next to the app (bundled into
-the release) — so no module has to hard-code it.
+The version lives in one place — `[project].version` in `pyproject.toml`
+(bundled into the release) — so no module has to hard-code it.
 """
 
 from __future__ import annotations
 
-import json
+import sys
+from pathlib import Path
 from typing import Tuple
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 from core.logger import logger
 from core.utils import get_resource_path
 
-VERSION_FILE = "version.json"
+VERSION_FILE = "pyproject.toml"
+
+
+def read_project_version(path: Path) -> str:
+    """`[project].version` of a pyproject.toml. Raises when it cannot be read."""
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    return str(data["project"]["version"]).strip()
 
 
 def read_current_version() -> str:
     """The version of this build, e.g. "1.0.2" ("" when it cannot be read)."""
     try:
-        data = json.loads(get_resource_path(VERSION_FILE).read_text(encoding="utf-8"))
-        return str(data.get("version") or "").strip()
-    except (OSError, ValueError, AttributeError) as e:
+        return read_project_version(get_resource_path(VERSION_FILE))
+    except (OSError, ValueError, KeyError, TypeError) as e:
         logger.error(f"[updater] Cannot read {VERSION_FILE}: {e}")
         return ""
 

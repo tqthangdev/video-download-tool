@@ -19,14 +19,16 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # The script lives in scripts/, so the project root is one level up: every path
-# below (assets, data, version.json, vendor, dist) is relative to it.
+# below (assets, data, pyproject.toml, vendor, dist) is relative to it.
 ROOT = Path(__file__).resolve().parent.parent
 
 APP_NAME = "VideoDownloadTool"
@@ -217,6 +219,21 @@ def _entry_point(dist_dir: Path, name: str, onefile: bool) -> Path:
     return (ROOT / "dist" / exe_name) if onefile else (dist_dir / exe_name)
 
 
+def write_legacy_version_file(folder: Path) -> Path:
+    """Generate version.json from pyproject.toml.
+
+    Installs up to 1.6.1 refuse an update package that has no version.json, so
+    releases keep shipping it until those installs no longer matter.
+    """
+    sys.path.insert(0, str(ROOT))
+    from core.updater.version import read_project_version
+
+    path = folder / "version.json"
+    version = read_project_version(ROOT / "pyproject.toml")
+    path.write_text(json.dumps({"version": version}) + "\n", encoding="utf-8")
+    return path
+
+
 def build(name: str, onefile: bool, console: bool) -> int:
     ensure_pyinstaller()
 
@@ -254,10 +271,11 @@ def build(name: str, onefile: bool, console: bool) -> int:
     if assets.is_dir():
         command += ["--add-data", f"{assets}{os.pathsep}assets"]
 
-    # version.json is read at runtime (core/updater/version.py).
-    version_file = ROOT / "version.json"
-    if version_file.is_file():
-        command += ["--add-data", f"{version_file}{os.pathsep}."]
+    # pyproject.toml is read at runtime (core/updater/version.py).
+    command += ["--add-data", f"{ROOT / 'pyproject.toml'}{os.pathsep}."]
+    legacy_dir = tempfile.TemporaryDirectory()
+    legacy_file = write_legacy_version_file(Path(legacy_dir.name))
+    command += ["--add-data", f"{legacy_file}{os.pathsep}."]
 
     # FFmpeg + Deno are bundled next to the app (core.download.ytdlp finds them).
     binaries = vendor_binaries()
@@ -313,6 +331,7 @@ def build(name: str, onefile: bool, console: bool) -> int:
 
     print("Running:", " ".join(command))
     exit_code = subprocess.call(command, cwd=str(ROOT))
+    legacy_dir.cleanup()
     if exit_code != 0:
         return exit_code
 
