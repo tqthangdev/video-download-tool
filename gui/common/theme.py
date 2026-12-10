@@ -297,15 +297,15 @@ QGroupBox {{
     background-color: {p['panel']};
     border: 1px solid {p['group_border']};
     border-radius: 6px;
-    margin-top: 22px;
+    margin-top: 8px;
     padding: {SPACE_XS}px;
     font-weight: bold;
 }}
 QGroupBox::title {{
     subcontrol-origin: margin;
     subcontrol-position: top left;
-    left: 2px;
-    padding: 2px 0px;
+    left: 6px;
+    padding: 0px 3px;
     color: {p['group_title']};
 }}
 QGroupBox .QWidget, QGroupBox VideoPreview, QGroupBox QStackedWidget,
