@@ -1,6 +1,6 @@
 """Shared small widget factories used across the GUI panels."""
 
-from PyQt6.QtCore import QSize
+from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QColor, QIcon, QPalette
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -118,11 +118,15 @@ def make_help_button(callback=None) -> QToolButton:
 
 def make_radio_button(text: str) -> QRadioButton:
     """A QRadioButton using the app's custom indicator icons."""
-    return QRadioButton(text)
+    radio = QRadioButton(text)
+    radio.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+    return radio
 
 
 def make_checkbox(text: str) -> QCheckBox:
     """A QCheckBox using the app's custom indicator icons."""
     cb = QCheckBox(text)
     cb.setFixedHeight(CHECKBOX_HEIGHT)
+    # Keyboard focus only, so a mouse click does not leave the box highlighted.
+    cb.setFocusPolicy(Qt.FocusPolicy.TabFocus)
     return cb

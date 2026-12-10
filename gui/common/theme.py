@@ -197,10 +197,31 @@ QPushButton:hover {{
 QPushButton:pressed {{
     background-color: {p['button_pressed']};
 }}
-QPushButton:disabled {{
+QPushButton:focus {{
+    border-color: {p['accent']};
+}}
+QPushButton#primary {{
+    background-color: {p['accent']};
+    border-color: {p['accent']};
+    color: {p['on_accent']};
+    font-weight: bold;
+}}
+QPushButton#primary:hover {{
+    background-color: {p['accent_hover']};
+}}
+QPushButton#primary:pressed {{
+    background-color: {p['accent_pressed']};
+}}
+QPushButton#primary:focus {{
+    border-color: {p['text_strong']};
+}}
+QPushButton:disabled, QPushButton#primary:disabled {{
     background-color: {p['button_off_bg']};
     border-color: {p['button_off_border']};
     color: {p['button_off_text']};
+}}
+QPushButton, QLineEdit, QSpinBox, QComboBox {{
+    min-height: 20px;
 }}
 QLineEdit, QSpinBox, QComboBox {{
     background-color: {p['input_bg']};
@@ -211,15 +232,18 @@ QLineEdit, QSpinBox, QComboBox {{
 }}
 QLineEdit:focus, QSpinBox:focus, QComboBox:focus {{
     border: 2px solid {p['accent']};
+    padding: 4px 7px;
     background-color: {p['input_focus_bg']};
 }}
 QLineEdit#compact_input {{
     border-radius: 3px;
+    min-height: 0px;
     padding: 0px 4px;
 }}
 QLineEdit#session_name_input[readOnly="true"] {{
     background: transparent;
     border: none;
+    min-height: 0px;
     padding: 0px;
     color: {p['text']};
 }}
@@ -270,18 +294,29 @@ QSpinBox::down-arrow:pressed {{
     image: url("assets/icons/spin/spin-down-active.svg");
 }}
 QGroupBox {{
+    background-color: {p['panel']};
     border: 1px solid {p['group_border']};
-    border-radius: 4px;
-    margin-top: 13px;
-    padding: 1px;
+    border-radius: 6px;
+    margin-top: 22px;
+    padding: {SPACE_XS}px;
     font-weight: bold;
 }}
 QGroupBox::title {{
     subcontrol-origin: margin;
     subcontrol-position: top left;
-    left: 6px;
-    padding: 0px 3px;
+    left: 2px;
+    padding: 2px 0px;
     color: {p['group_title']};
+}}
+QGroupBox .QWidget, QGroupBox VideoPreview, QGroupBox QStackedWidget,
+QGroupBox QLabel, QGroupBox QCheckBox, QGroupBox QRadioButton {{
+    background: transparent;
+}}
+QSplitter::handle {{
+    background: transparent;
+}}
+QCheckBox:focus, QRadioButton:focus {{
+    color: {p['accent']};
 }}
 QRadioButton::indicator {{
     width: 14px;
@@ -311,6 +346,7 @@ QListWidget {{
 }}
 QListWidget#queue_list {{
     background: transparent;
+    border: none;
 }}
 QTextEdit {{
     background-color: {p['surface']};

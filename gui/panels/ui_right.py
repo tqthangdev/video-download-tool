@@ -36,17 +36,18 @@ class RightPanel(QWidget):
 
     def init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 0, 6, 6)
+        layout.setContentsMargins(0, 0, 8, 8)
 
         # ================= BUTTON ROW (top) =================
         self.btn_start = QPushButton(tr("start"))
+        self.btn_start.setObjectName("primary")
         self.btn_resume = QPushButton(tr("resume"))
         self.btn_pause = QPushButton(tr("pause"))
         self.btn_clear = QPushButton(tr("clear_done"))
 
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 0, 0, 0)
-        btn_row.setSpacing(4)
+        btn_row.setSpacing(8)
         btn_row.addWidget(self.btn_start)
         btn_row.addWidget(self.btn_resume)
         btn_row.addWidget(self.btn_pause)
@@ -66,7 +67,6 @@ class RightPanel(QWidget):
         # The group title doubles as the queue header (it carries the count).
         self.queue_group = QGroupBox(tr("queue"))
         group_layout = QVBoxLayout(self.queue_group)
-        # group_layout.setContentsMargins(4, 1, 4, 4)
         group_layout.setSpacing(4)
         group_layout.addWidget(self.row_buttons)
         group_layout.addSpacing(8)

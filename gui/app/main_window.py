@@ -10,10 +10,10 @@ from qasync import asyncSlot
 
 from PyQt6.QtGui import QAction, QActionGroup, QCursor, QIcon
 from PyQt6.QtWidgets import (
+    QSplitter,
     QApplication,
     QDialog,
     QFileDialog,
-    QHBoxLayout,
     QMenuBar,
     QMessageBox,
     QPushButton,
@@ -64,6 +64,7 @@ class MainWindow(QWidget):
         set_lang(CONFIG.get("language", "vi"))
 
         self.setWindowTitle(tr("app_title"))
+        self.setMinimumSize(760, 560)
         self.resize(900, 650)
         screen = self.screen().availableGeometry()
         window = self.frameGeometry()
@@ -103,14 +104,19 @@ class MainWindow(QWidget):
         root.setSpacing(0)
         root.addWidget(self._build_menu_bar())
 
-        layout = QHBoxLayout()
+        splitter = QSplitter(Qt.Orientation.Horizontal)
 
         self.left = LeftPanel(self.settings)
         self.right = RightPanel()
 
-        layout.addWidget(self.left, 3)
-        layout.addWidget(self.right, 3)
-        root.addLayout(layout)
+        splitter.addWidget(self.left)
+        splitter.addWidget(self.right)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(8)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([450, 450])
+        root.addWidget(splitter, 1)
         self.setLayout(root)
 
         self.left.btn_paste.clicked.connect(self.on_paste_url)

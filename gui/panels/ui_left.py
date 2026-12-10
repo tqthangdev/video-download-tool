@@ -33,14 +33,13 @@ class LeftPanel(QWidget):
 
     def init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 0, 6, 6)
-        layout.setSpacing(6)
+        layout.setContentsMargins(8, 0, 0, 8)
+        layout.setSpacing(8)
 
         # ================= SOURCE (URL + output folder) =================
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText(tr("url_placeholder"))
         self.url_input.setReadOnly(True)
-        self.url_input.setFixedHeight(29)
 
         self.btn_paste = QPushButton(tr("paste"))
         self.btn_paste.setFixedWidth(SIDE_BUTTON_WIDTH)
@@ -76,6 +75,7 @@ class LeftPanel(QWidget):
         path_layout.addWidget(self.btn_folder)
 
         self.btn_add = QPushButton(tr("add_queue"))
+        self.btn_add.setObjectName("primary")
         self.btn_add.setDisabled(True)
 
         # ================= OPTIONS =================
@@ -131,6 +131,14 @@ class LeftPanel(QWidget):
         layout.addWidget(self._build_source_group(url_row, path_row), 0)
         layout.addWidget(self._build_options_group(shutdown_row), 0)
         layout.addWidget(self._build_preview_group(), 1)
+
+        order = (
+            self.url_input, self.btn_paste, self.path_input, self.btn_folder,
+            self.btn_add, self.auto_queue_cb, self.auto_mp3_cb,
+            self.shutdown_cb, self.shutdown_delay,
+        )
+        for first, second in zip(order, order[1:]):
+            QWidget.setTabOrder(first, second)
 
         # events that only affect this panel's own widgets
         self.btn_folder.clicked.connect(self.pick_folder)
