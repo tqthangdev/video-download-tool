@@ -7,6 +7,7 @@ import stat
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from http.client import HTTPConnection
 
 import pytest
@@ -896,3 +897,49 @@ def test_restore_is_only_attempted_once():
     MainWindow._start_restore(fake)
     MainWindow._start_restore(fake)
     assert calls == ["check"]
+
+
+def test_queue_buttons_disable_start_while_paused_or_running():
+    class Button:
+        def __init__(self):
+            self.enabled = None
+
+        def setEnabled(self, value):
+            self.enabled = value
+
+    class Right:
+        def __init__(self):
+            self.btn_start = Button()
+            self.btn_resume = Button()
+            self.btn_pause = Button()
+            self.paused_status = False
+
+        def has_status(self, status):
+            return status == "Paused" and self.paused_status
+
+    class Engine:
+        def __init__(self, *, running=False, paused=False):
+            self.running = running
+            self.is_paused = paused
+            self.is_idle = not running and not paused
+
+    def update(engine, paused_status=False):
+        right = Right()
+        right.paused_status = paused_status
+        MainWindow._update_buttons(SimpleNamespace(right=right, engine=engine))
+        return right
+
+    idle = update(Engine())
+    assert idle.btn_start.enabled is True
+    assert idle.btn_resume.enabled is False
+    assert idle.btn_pause.enabled is False
+
+    running = update(Engine(running=True))
+    assert running.btn_start.enabled is False
+    assert running.btn_resume.enabled is False
+    assert running.btn_pause.enabled is True
+
+    paused = update(Engine(paused=True), paused_status=True)
+    assert paused.btn_start.enabled is False
+    assert paused.btn_resume.enabled is True
+    assert paused.btn_pause.enabled is False

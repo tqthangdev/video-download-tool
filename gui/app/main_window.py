@@ -1017,6 +1017,7 @@ class MainWindow(QWidget):
 
     def _update_buttons(self):
         can_resume = self.right.has_status("Paused")
+        self.right.btn_start.setEnabled(self.engine.is_idle)
         if self.engine.running:
             self.right.btn_resume.setEnabled(False)
             self.right.btn_pause.setEnabled(True)
