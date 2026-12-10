@@ -50,6 +50,11 @@ class RightPanel(QWidget):
         self.btn_pause = QPushButton(tr("pause"))
         self.btn_clear = QPushButton(tr("clear_done"))
 
+        # Keyboard focus only: when a clicked Start gets disabled, Qt would hand
+        # its focus to the next button (Clear Done).
+        for button in (self.btn_start, self.btn_resume, self.btn_pause, self.btn_clear):
+            button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 0, 0, 0)
         btn_row.setSpacing(8)
